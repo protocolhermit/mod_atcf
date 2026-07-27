@@ -23,13 +23,30 @@ run_uac() { # caller callee pause_ms [scenario] [localport] [dport]
 		-m 1 -l 1 -timeout 60s -timeout_error -p "$lp" -d "$3" >/dev/null 2>&1
 }
 expect_rc()  { if [ "$1" -eq 0 ]; then PASS=$((PASS+1)); echo "PASS: $2"; else FAIL=$((FAIL+1)); echo "FAIL: $2 (sipp rc=$1)"; fi; }
-expect_log() { if grep -qE "$1" "$LOG"; then PASS=$((PASS+1)); echo "PASS: $2"; else FAIL=$((FAIL+1)); echo "FAIL: $2 (missing: $1)"; fi; }
-expect_api() { local out; out=$(fscli "$1"); if echo "$out" | grep -qE "$2"; then PASS=$((PASS+1)); echo "PASS: $3";
+expect_log() { if grep -qE -- "$1" "$LOG"; then PASS=$((PASS+1)); echo "PASS: $2"; else FAIL=$((FAIL+1)); echo "FAIL: $2 (missing: $1)"; fi; }
+expect_api() { local out; out=$(fscli "$1"); if echo "$out" | grep -qE -- "$2"; then PASS=$((PASS+1)); echo "PASS: $3";
                else FAIL=$((FAIL+1)); echo "FAIL: $3 (cmd: $1, got: $(echo "$out"|head -3))"; fi; }
 
 scenario_load() {
 	start_fs
 	expect_api "atcf status" "mod_atcf: up" "module loads and answers status"
+	stop_fs
+}
+
+scenario_config() {
+	local F="$DIR/fs_sandbox/conf/freeswitch.xml"
+	start_fs
+	expect_api "atcf status" "config: source=xml local-stn-sr=sip:\+99ATCFSR@atcf.test network-gateway=net-gw enabled=true" \
+	           "settings parsed from xml"
+	expect_api "atcf reload" "\+OK reloaded" "reload with good config"
+	cp "$F" "$F.bak"
+	sed -i 's/local-stn-sr" value="[^"]*"/local-stn-sr" value=""/' "$F"
+	fscli "reloadxml" >/dev/null   # re-parse the on-disk XML into FreeSWITCH's cached tree first;
+	                               # switch_xml_open_cfg reads that cache, not the file, on its own
+	expect_api "atcf reload" "-ERR local-stn-sr is required" "reload rejects missing local-stn-sr"
+	expect_api "atcf status" "local-stn-sr=sip:\+99ATCFSR" "old config kept after rejected reload"
+	mv "$F.bak" "$F"
+	fscli "reloadxml" >/dev/null   # restore the cache to the good on-disk config before stop_fs
 	stop_fs
 }
 
