@@ -5,6 +5,7 @@ typedef struct {
 	char access_uuid[64];
 	char network_uuid[64];
 	int used;
+	int handed_over;   /* 1 once a handover has swapped access_uuid onto a CS leg */
 	time_t created;
 } mm_atcf_anchor_ent_t;
 
@@ -40,6 +41,7 @@ void mm_atcf_anchor_register(const char *impu, const char *access_uuid, const ch
 	switch_set_string(e->access_uuid, switch_str_nil(access_uuid));
 	switch_set_string(e->network_uuid, switch_str_nil(network_uuid));
 	e->used = 1;
+	e->handed_over = 0;   /* register is only ever a fresh normal-call anchor, never a handover */
 	e->created = switch_epoch_time_now(NULL);
 	switch_mutex_unlock(g.mx);
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
@@ -88,12 +90,14 @@ switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const ch
 	const char *new_leg = switch_core_session_get_uuid(session);
 	mm_atcf_anchor_ent_t *e;
 	char old_access[64] = "", network[64] = "";
+	int handed_over = 0;
 	switch_stream_handle_t s1 = { 0 }, s2 = { 0 };
 
 	switch_mutex_lock(g.mx);
 	if ((e = switch_core_hash_find(g.tbl, impu)) && e->used) {
 		switch_copy_string(old_access, e->access_uuid, sizeof(old_access));
 		switch_copy_string(network, e->network_uuid, sizeof(network));
+		handed_over = e->handed_over;
 	}
 	switch_mutex_unlock(g.mx);
 
@@ -102,6 +106,16 @@ switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const ch
 		    "MM_ATCF_HANDOVER reject reason=no-anchor impu=%s\n", impu);
 		return SWITCH_STATUS_FALSE;   /* caller answers 404 */
 	}
+
+	if (handed_over) {
+		/* design §6: a retransmitted/duplicate handover INVITE for an IMPU that has
+		 * already been swapped onto a CS leg must be idempotent -- no second
+		 * uuid_bridge/uuid_kill against the CS leg the first handover just installed. */
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE,
+		    "MM_ATCF_HANDOVER noop reason=already-handed-over impu=%s\n", impu);
+		return SWITCH_STATUS_SUCCESS;
+	}
+
 	{
 		switch_core_session_t *chk = switch_core_session_locate(old_access);
 		if (!chk) {
@@ -115,13 +129,25 @@ switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const ch
 	SWITCH_STANDARD_STREAM(s1);
 	{ char a[160]; switch_snprintf(a, sizeof(a), "%s %s", network, new_leg);
 	  switch_api_execute("uuid_bridge", a, NULL, &s1); }
+	if (!(s1.data && !strncasecmp((char *)s1.data, "+OK", 3))) {
+		/* design §6: leg-swap failure must not tear down the still-good original
+		 * access leg -- skip uuid_kill entirely and leave the anchor untouched. */
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+		    "MM_ATCF_HANDOVER reject reason=bridge-failed impu=%s\n", impu);
+		switch_safe_free(s1.data);
+		return SWITCH_STATUS_FALSE;
+	}
 	switch_safe_free(s1.data);
+
 	SWITCH_STANDARD_STREAM(s2);
 	switch_api_execute("uuid_kill", old_access, NULL, &s2);
 	switch_safe_free(s2.data);
 
 	switch_mutex_lock(g.mx);
-	if ((e = switch_core_hash_find(g.tbl, impu))) switch_set_string(e->access_uuid, new_leg);
+	if ((e = switch_core_hash_find(g.tbl, impu))) {
+		switch_set_string(e->access_uuid, new_leg);
+		e->handed_over = 1;
+	}
 	switch_mutex_unlock(g.mx);
 
 	g_handovers++;

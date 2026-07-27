@@ -57,13 +57,14 @@ scenario_anchor() {
 	stop_fs
 }
 
-run_stnsr() { # served_impu [localport] [scenario]
+run_stnsr() { # served_impu [localport] [scenario] [timeout]
 	local lp="${2:-5162}"
 	local scen="${3:-uac_stnsr.xml}"
+	local to="${4:-60s}"
 	local csv="/tmp/atcf_fs/uac_${lp}.csv"
 	printf 'SEQUENTIAL\n%s;;\n' "$1" > "$csv"
 	sipp 127.0.0.1:5180 -sf "$DIR/sipp/$scen" -inf "$csv" \
-		-m 1 -l 1 -timeout 60s -p "$lp" >/dev/null 2>&1
+		-m 1 -l 1 -timeout "$to" -p "$lp" >/dev/null 2>&1
 }
 
 scenario_handover() {
@@ -80,6 +81,14 @@ scenario_handover() {
 	run_stnsr "+911140445020"
 	expect_log "MM_ATCF_HANDOVER swap impu=sip:\+911140445020@atcf.test" "handover leg swap executed"
 	expect_api "atcf status" "handovers: 1" "handover counter increments"
+	expect_api "atcf anchors" "anchors: 1" "anchor entry survives the swap intact"
+	# Design §6: a repeat handover INVITE for an IMPU already handed over must be a
+	# no-op, not a second swap (which would tear down the CS leg the first one just
+	# installed). Short timeout: we only need the log line, not a SIP-level response.
+	run_stnsr "+911140445020" 5162 "uac_stnsr.xml" 3s
+	expect_log "MM_ATCF_HANDOVER noop reason=already-handed-over impu=sip:\+911140445020@atcf.test" \
+	           "repeat handover for already-handed-over impu is idempotent"
+	expect_api "atcf status" "handovers: 1" "handover counter does not double-count the no-op"
 	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
 	kill "$uac_bg" 2>/dev/null; wait "$uac_bg" 2>/dev/null
 	stop_fs
