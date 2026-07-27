@@ -2,6 +2,7 @@
 #include <string.h>
 #include "mm_atcf_config.h"
 #include "mm_atcf_anchor.h"
+#include "mm_atcf_util.h"
 
 SWITCH_MODULE_LOAD_FUNCTION(mod_atcf_load);
 SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_atcf_shutdown);
@@ -68,7 +69,11 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 	else
 		switch_snprintf(impu, sizeof(impu), "sip:%s@atcf.test", pai);
 
-	/* Not a handover yet in this task — Task 5 adds the STN-SR branch here. */
+	if (mm_atcf_stn_sr_match(st.local_stn_sr, zstr(dest_num) ? "" : dest_num)) {
+		if (mm_atcf_anchor_handover(session, impu) != SWITCH_STATUS_SUCCESS)
+			switch_channel_hangup(channel, SWITCH_CAUSE_NO_ROUTE_DESTINATION);
+		return;
+	}
 
 	/* Normal call: originate the fixed network leg, anchor with real media
 	 * (proxy_media=false) — that's the whole point of an ATGW. */
@@ -101,6 +106,7 @@ SWITCH_STANDARD_API(atcf_api_function)
 		stream->write_function(stream,
 		    "mod_atcf: up\nconfig: source=%s local-stn-sr=%s network-gateway=%s enabled=%s\n",
 		    mm_atcf_config_source(), st.local_stn_sr, st.network_gateway, st.enabled ? "true" : "false");
+		stream->write_function(stream, "handovers: %u\n", mm_atcf_anchor_handover_count());
 	} else if (!strcasecmp(cmd, "anchors")) {
 		mm_atcf_anchor_status(stream);
 	} else if (!strcasecmp(cmd, "reload")) {

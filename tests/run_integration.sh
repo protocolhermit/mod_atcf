@@ -57,6 +57,33 @@ scenario_anchor() {
 	stop_fs
 }
 
+run_stnsr() { # served_impu [localport]
+	local lp="${2:-5162}"
+	local csv="/tmp/atcf_fs/uac_${lp}.csv"
+	printf 'SEQUENTIAL\n%s;;\n' "$1" > "$csv"
+	sipp 127.0.0.1:5180 -sf "$DIR/sipp/uac_stnsr.xml" -inf "$csv" \
+		-m 1 -l 1 -timeout 60s -p "$lp" >/dev/null 2>&1
+}
+
+scenario_handover() {
+	start_fs
+	( run_uac "+911140445020" "+911140445007" 8000 ) &
+	local uac_bg=$!
+	local i anchored=0
+	for i in $(seq 1 20); do
+		fscli "atcf anchors" | grep -q "911140445020" && { anchored=1; break; }
+		sleep 0.5
+	done
+	if [ "$anchored" -eq 1 ]; then PASS=$((PASS+1)); echo "PASS: anchored call registered before handover";
+	else FAIL=$((FAIL+1)); echo "FAIL: anchor never registered (race)"; fi
+	run_stnsr "+911140445020"
+	expect_log "MM_ATCF_HANDOVER swap impu=sip:\+911140445020@atcf.test" "handover leg swap executed"
+	expect_api "atcf status" "handovers: 1" "handover counter increments"
+	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
+	kill "$uac_bg" 2>/dev/null; wait "$uac_bg" 2>/dev/null
+	stop_fs
+}
+
 SCENARIOS="${*:-load}"
 for s in $SCENARIOS; do
 	fn="scenario_$s"

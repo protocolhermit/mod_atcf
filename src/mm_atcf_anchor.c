@@ -85,8 +85,49 @@ void mm_atcf_anchor_status(switch_stream_handle_t *stream)
 
 switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const char *impu)
 {
-	(void)session; (void)impu;
-	return SWITCH_STATUS_FALSE;   /* implemented in Task 5 */
+	const char *new_leg = switch_core_session_get_uuid(session);
+	mm_atcf_anchor_ent_t *e;
+	char old_access[64] = "", network[64] = "";
+	switch_stream_handle_t s1 = { 0 }, s2 = { 0 };
+
+	switch_mutex_lock(g.mx);
+	if ((e = switch_core_hash_find(g.tbl, impu)) && e->used) {
+		switch_copy_string(old_access, e->access_uuid, sizeof(old_access));
+		switch_copy_string(network, e->network_uuid, sizeof(network));
+	}
+	switch_mutex_unlock(g.mx);
+
+	if (zstr(old_access)) {
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+		    "MM_ATCF_HANDOVER reject reason=no-anchor impu=%s\n", impu);
+		return SWITCH_STATUS_FALSE;   /* caller answers 404 */
+	}
+	{
+		switch_core_session_t *chk = switch_core_session_locate(old_access);
+		if (!chk) {
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+			    "MM_ATCF_HANDOVER reject reason=stale-anchor impu=%s\n", impu);
+			return SWITCH_STATUS_FALSE;   /* caller answers 480: old leg already gone */
+		}
+		switch_core_session_rwunlock(chk);
+	}
+
+	SWITCH_STANDARD_STREAM(s1);
+	{ char a[160]; switch_snprintf(a, sizeof(a), "%s %s", network, new_leg);
+	  switch_api_execute("uuid_bridge", a, NULL, &s1); }
+	switch_safe_free(s1.data);
+	SWITCH_STANDARD_STREAM(s2);
+	switch_api_execute("uuid_kill", old_access, NULL, &s2);
+	switch_safe_free(s2.data);
+
+	switch_mutex_lock(g.mx);
+	if ((e = switch_core_hash_find(g.tbl, impu))) switch_set_string(e->access_uuid, new_leg);
+	switch_mutex_unlock(g.mx);
+
+	g_handovers++;
+	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE,
+	    "MM_ATCF_HANDOVER swap impu=%s network=%s new_access=%s\n", impu, network, new_leg);
+	return SWITCH_STATUS_SUCCESS;
 }
 
 uint32_t mm_atcf_anchor_handover_count(void) { return g_handovers; }
