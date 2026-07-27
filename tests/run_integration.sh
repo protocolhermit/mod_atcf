@@ -104,7 +104,12 @@ scenario_handover_race() {
 	done
 	if [ "$anchored" -eq 1 ]; then PASS=$((PASS+1)); echo "PASS: anchored call registered before race";
 	else FAIL=$((FAIL+1)); echo "FAIL: anchor never registered (race setup)"; fi
-	wait "$uac_bg" 2>/dev/null   # let the 2s call finish and hang up on its own (BYE in uac_call.xml)
+	wait "$uac_bg" 2>/dev/null
+	# Same sandbox-loopback limitation mod_mmtel's own HANDOFF.md documents: a UAC BYE
+	# does not propagate across this on-box bridge, so the anchored call stays up after
+	# sipp exits. Force a genuine hangup (as mod_mmtel's own tests do) so
+	# CHANNEL_HANGUP_COMPLETE actually fires and evicts the anchor entry.
+	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1
 	sleep 1                      # let CHANNEL_HANGUP_COMPLETE evict the anchor entry
 	run_stnsr "+911140445021"
 	expect_log "MM_ATCF_HANDOVER reject reason=no-anchor impu=sip:\+911140445021@atcf.test" \
