@@ -1,14 +1,96 @@
 #include <switch.h>
+#include <string.h>
 #include "mm_atcf_config.h"
+#include "mm_atcf_anchor.h"
 
 SWITCH_MODULE_LOAD_FUNCTION(mod_atcf_load);
 SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_atcf_shutdown);
 SWITCH_MODULE_DEFINITION(mod_atcf, mod_atcf_load, mod_atcf_shutdown, NULL);
 
+/* A raw "sip_P-Asserted-Identity" channel var carries the header verbatim, e.g.
+ * "<sip:+911140445001@atcf.test>" — strip the enclosing "<...>" and any ";param"
+ * suffix so downstream code (the impu correlation key, the origination dialstring's
+ * {origination_caller_id_number=...} argument) gets a plain address, not a string
+ * containing "<", ">", ":" in a shape that can corrupt dialstring parsing. Mirrors
+ * mod_mmtel's mm_profile_canonicalize_impu (src/mm_profile.c), scoped down: no
+ * lowercasing needed here since mm_atcf_stn_sr_match and hash-table lookups don't
+ * require it. */
+static void clean_identity(const char *raw, char *out, size_t len)
+{
+	char buf[256];
+	char *p;
+	switch_snprintf(buf, sizeof(buf), "%s", zstr(raw) ? "anonymous" : raw);
+	if ((p = strchr(buf, '<'))) memmove(buf, p + 1, strlen(p + 1) + 1);
+	if ((p = strchr(buf, '>'))) *p = '\0';
+	if ((p = strchr(buf, ';'))) *p = '\0';
+	switch_snprintf(out, len, "%s", buf);
+}
+
 SWITCH_STANDARD_APP(atcf_inbound_function)
 {
-	/* wired up in Task 4/5 */
-	(void)session; (void)data;
+	switch_channel_t *channel = switch_core_session_get_channel(session);
+	mm_atcf_settings_t st;
+	const char *pai_raw, *dest_num;
+	char pai[256], impu[256];
+
+	mm_atcf_config_get(&st);
+
+	pai_raw = switch_channel_get_variable(channel, "sip_P-Asserted-Identity");
+	if (zstr(pai_raw)) pai_raw = switch_channel_get_variable(channel, "caller_id_number");
+	clean_identity(pai_raw, pai, sizeof(pai));
+	/* destination_number, not sip_req_uri: the latter is the FULL incoming Request-URI
+	 * (user@host:port of THIS access leg), and appending a host:port to the gateway's
+	 * dial-string destination makes FreeSWITCH target that embedded host:port instead
+	 * of the gateway's own configured proxy -- looping the network leg straight back
+	 * into this same access profile instead of reaching the network-gateway target. */
+	dest_num = switch_channel_get_variable(channel, "destination_number");
+
+	if (!st.enabled) {   /* pass-through: bridge to the network gateway, no anchor */
+		switch_call_cause_t cause;
+		switch_core_session_t *peer = NULL;
+		char dialstr[256];
+		switch_snprintf(dialstr, sizeof(dialstr), "sofia/gateway/%s/%s",
+		    st.network_gateway, zstr(dest_num) ? "" : dest_num);
+		if (switch_ivr_originate(session, &peer, &cause, dialstr, 60, NULL, NULL, NULL, NULL, NULL,
+		                         SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS && peer) {
+			switch_ivr_multi_threaded_bridge(session, peer, NULL, NULL, NULL);
+			switch_core_session_rwunlock(peer);
+		} else {
+			switch_channel_hangup(channel, SWITCH_CAUSE_NO_ROUTE_DESTINATION);
+		}
+		return;
+	}
+
+	/* served IMPU: build "sip:user@domain" from the already-cleaned PAI — a stable
+	 * correlation key. No number-analysis here; that stays mod_mmtel's job. */
+	if (strchr(pai, '@'))
+		switch_snprintf(impu, sizeof(impu), "%s%s", strncasecmp(pai, "sip:", 4) ? "sip:" : "", pai);
+	else
+		switch_snprintf(impu, sizeof(impu), "sip:%s@atcf.test", pai);
+
+	/* Not a handover yet in this task — Task 5 adds the STN-SR branch here. */
+
+	/* Normal call: originate the fixed network leg, anchor with real media
+	 * (proxy_media=false) — that's the whole point of an ATGW. */
+	{
+		switch_call_cause_t cause;
+		switch_core_session_t *peer = NULL;
+		char dialstr[256];
+		switch_snprintf(dialstr, sizeof(dialstr),
+		    "{proxy_media=false,origination_caller_id_number=%s}sofia/gateway/%s/%s",
+		    pai, st.network_gateway, zstr(dest_num) ? "" : dest_num);
+		if (switch_ivr_originate(session, &peer, &cause, dialstr, 60, NULL, NULL, NULL, NULL, NULL,
+		                         SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS && peer) {
+			switch_channel_set_variable(channel, "atcf_anchor", "true");
+			switch_channel_set_variable(channel, "atcf_served_impu", impu);
+			mm_atcf_anchor_register(impu, switch_core_session_get_uuid(session),
+			                        switch_core_session_get_uuid(peer));
+			switch_ivr_multi_threaded_bridge(session, peer, NULL, NULL, NULL);
+			switch_core_session_rwunlock(peer);
+		} else {
+			switch_channel_hangup(channel, SWITCH_CAUSE_NO_ROUTE_DESTINATION);
+		}
+	}
 }
 
 SWITCH_STANDARD_API(atcf_api_function)
@@ -19,6 +101,8 @@ SWITCH_STANDARD_API(atcf_api_function)
 		stream->write_function(stream,
 		    "mod_atcf: up\nconfig: source=%s local-stn-sr=%s network-gateway=%s enabled=%s\n",
 		    mm_atcf_config_source(), st.local_stn_sr, st.network_gateway, st.enabled ? "true" : "false");
+	} else if (!strcasecmp(cmd, "anchors")) {
+		mm_atcf_anchor_status(stream);
 	} else if (!strcasecmp(cmd, "reload")) {
 		char err[256];
 		if (mm_atcf_config_load(err, sizeof(err)) == SWITCH_STATUS_SUCCESS)
@@ -45,6 +129,9 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_atcf_load)
 		return SWITCH_STATUS_GENERR;
 	}
 
+	mm_atcf_anchor_init(pool);
+	switch_event_bind("mod_atcf", SWITCH_EVENT_CHANNEL_HANGUP_COMPLETE, NULL, mm_atcf_anchor_on_hangup, NULL);
+
 	SWITCH_ADD_APP(app_interface, "atcf_inbound", "ATCF inbound access-leg pipeline",
 	               "Anchor the access leg and recognize SRVCC handover requests",
 	               atcf_inbound_function, "", SAF_NONE);
@@ -57,5 +144,7 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_atcf_load)
 
 SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_atcf_shutdown)
 {
+	switch_event_unbind_callback(mm_atcf_anchor_on_hangup);
+	mm_atcf_anchor_shutdown();
 	return SWITCH_STATUS_SUCCESS;
 }

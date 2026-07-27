@@ -50,6 +50,13 @@ scenario_config() {
 	stop_fs
 }
 
+scenario_anchor() {
+	start_fs
+	run_uac "+911140445001" "+911140445007" 3000
+	expect_log "MM_ATCF_ANCHOR register impu=sip:\+911140445001@atcf.test" "call anchored with real media"
+	stop_fs
+}
+
 SCENARIOS="${*:-load}"
 for s in $SCENARIOS; do
 	fn="scenario_$s"

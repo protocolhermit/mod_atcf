@@ -1,4 +1,5 @@
 mod_atcf.so
+tests/unit/test_atcf_util
 .superpowers/
 # sipp/FUSE transient artifacts
 *.fuse_hidden*
