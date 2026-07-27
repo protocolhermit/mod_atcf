@@ -52,14 +52,17 @@ void mm_atcf_anchor_on_hangup(switch_event_t *event)
 	const char *impu = switch_event_get_header(event, "variable_atcf_served_impu");
 	const char *uuid = switch_event_get_header(event, "Unique-ID");
 	mm_atcf_anchor_ent_t *e;
+	int evicted = 0;
 	if (!switch_true(switch_event_get_header(event, "variable_atcf_anchor")) || zstr(impu)) return;
 	switch_mutex_lock(g.mx);
 	if ((e = switch_core_hash_find(g.tbl, impu)) && e->used && !zstr(uuid) &&
 	    (!strcmp(e->access_uuid, uuid) || !strcmp(e->network_uuid, uuid))) {
 		switch_core_hash_delete(g.tbl, impu);
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "MM_ATCF_ANCHOR evict impu=%s\n", impu);
+		evicted = 1;
 	}
 	switch_mutex_unlock(g.mx);
+	if (evicted)
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "MM_ATCF_ANCHOR evict impu=%s\n", impu);
 }
 
 void mm_atcf_anchor_status(switch_stream_handle_t *stream)
