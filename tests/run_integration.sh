@@ -57,11 +57,12 @@ scenario_anchor() {
 	stop_fs
 }
 
-run_stnsr() { # served_impu [localport]
+run_stnsr() { # served_impu [localport] [scenario]
 	local lp="${2:-5162}"
+	local scen="${3:-uac_stnsr.xml}"
 	local csv="/tmp/atcf_fs/uac_${lp}.csv"
 	printf 'SEQUENTIAL\n%s;;\n' "$1" > "$csv"
-	sipp 127.0.0.1:5180 -sf "$DIR/sipp/uac_stnsr.xml" -inf "$csv" \
+	sipp 127.0.0.1:5180 -sf "$DIR/sipp/$scen" -inf "$csv" \
 		-m 1 -l 1 -timeout 60s -p "$lp" >/dev/null 2>&1
 }
 
@@ -82,6 +83,49 @@ scenario_handover() {
 	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
 	kill "$uac_bg" 2>/dev/null; wait "$uac_bg" 2>/dev/null
 	stop_fs
+}
+
+scenario_handover_unknown() {
+	start_fs
+	run_stnsr "+911140449999" 5162 "uac_stnsr_unknown.xml"
+	expect_log "MM_ATCF_HANDOVER reject reason=no-anchor impu=sip:\+911140449999@atcf.test" \
+	           "handover to unanchored IMPU rejected"
+	stop_fs
+}
+
+scenario_handover_race() {
+	start_fs
+	( run_uac "+911140445021" "+911140445007" 2000 ) &
+	local uac_bg=$!
+	local i anchored=0
+	for i in $(seq 1 20); do
+		fscli "atcf anchors" | grep -q "911140445021" && { anchored=1; break; }
+		sleep 0.5
+	done
+	if [ "$anchored" -eq 1 ]; then PASS=$((PASS+1)); echo "PASS: anchored call registered before race";
+	else FAIL=$((FAIL+1)); echo "FAIL: anchor never registered (race setup)"; fi
+	wait "$uac_bg" 2>/dev/null   # let the 2s call finish and hang up on its own (BYE in uac_call.xml)
+	sleep 1                      # let CHANNEL_HANGUP_COMPLETE evict the anchor entry
+	run_stnsr "+911140445021"
+	expect_log "MM_ATCF_HANDOVER reject reason=no-anchor impu=sip:\+911140445021@atcf.test" \
+	           "handover after call already ended rejected, no zombie swap"
+	stop_fs
+}
+
+scenario_disabled() {
+	local F="$DIR/fs_sandbox/conf/freeswitch.xml"
+	cp "$F" "$F.bak"
+	sed -i 's/enabled" value="true"/enabled" value="false"/' "$F"
+	start_fs
+	run_uac "+911140445022" "+911140445007" 2000
+	expect_rc 0 "disabled ATCF completes a plain pass-through call"
+	if grep -q "MM_ATCF_ANCHOR register impu=sip:+911140445022" "$LOG"; then
+		FAIL=$((FAIL+1)); echo "FAIL: disabled ATCF must not anchor";
+	else
+		PASS=$((PASS+1)); echo "PASS: disabled ATCF does not anchor";
+	fi
+	stop_fs
+	mv "$F.bak" "$F"
 }
 
 SCENARIOS="${*:-load}"
