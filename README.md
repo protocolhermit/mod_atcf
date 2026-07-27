@@ -1,0 +1,59 @@
+# mod_atcf
+
+FreeSWITCH module implementing the ATCF (Access Transfer Control Function) and ATGW (Access
+Transfer Gateway) from TS 23.216 / 23.237 — anchors a served UE's access leg in the serving
+network and switches it from PS to CS at SRVCC handover, without the home SCC AS being involved.
+
+Design: `docs/superpowers/specs/2026-07-25-mod-atcf-design.md`.
+Sibling module: `mod_mmtel` (home-network SCC AS) — this module is self-contained and does not
+interoperate with it live (see design spec §1, §8).
+
+## Config (`atcf.conf`)
+
+```xml
+<configuration name="atcf.conf" description="ATCF/ATGW">
+  <settings>
+    <param name="local-stn-sr" value="sip:+99ATCFSR@atcf.test"/>
+    <param name="network-gateway" value="net-gw"/>
+    <param name="enabled" value="true"/>
+  </settings>
+</configuration>
+```
+
+- `local-stn-sr` — the STN-SR this ATCF instance owns; an inbound INVITE whose Request-URI
+  matches this is treated as an SRVCC handover request, not a new call.
+- `network-gateway` — the sofia gateway name for the fixed network-facing leg (never
+  re-negotiated across a handover).
+- `enabled` — `false` disables anchoring entirely; calls pass straight through to
+  `network-gateway` with no anchor and no handover recognition.
+
+## Dialplan
+
+Route every INVITE arriving on the access-facing sofia profile to the `atcf_inbound`
+application, unconditionally — it internally decides normal-call-anchor vs. handover-swap by
+comparing the Request-URI against `local-stn-sr`.
+
+## API
+
+- `atcf status` — module state, parsed config, handover counter.
+- `atcf anchors` — currently anchored calls (impu, access leg uuid, network leg uuid).
+- `atcf reload` — re-parse `atcf.conf`; a broken config is rejected and the running config is
+  kept.
+
+## Known limitations (v1)
+
+- Reverse / emergency / video / alerting-phase access transfer are not implemented (deferred,
+  see design spec §8).
+- No multi-session (active + held) anchoring — one anchor slot per served IMPU.
+- No I1 interface to a home SCC AS — `local-stn-sr` is a static config value.
+- No charging continuity — no Diameter interface at all.
+- Self-contained: no interop with `mod_mmtel`'s `mm_anchor.c`. Running both anchors for the
+  same call would double-anchor media; that integration is a documented future item, not built.
+
+## Test
+
+```
+make && make install
+bash tests/run_integration.sh load config anchor handover handover_unknown handover_race disabled
+bash tests/run_valgrind.sh
+```
