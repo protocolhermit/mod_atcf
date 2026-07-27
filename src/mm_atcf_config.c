@@ -1,0 +1,73 @@
+#include "mm_atcf_config.h"
+#include <string.h>
+
+static struct {
+	switch_mutex_t *mx;
+	mm_atcf_settings_t cur;
+	int loaded;
+} g;
+
+void mm_atcf_config_init(switch_memory_pool_t *pool)
+{
+	switch_mutex_init(&g.mx, SWITCH_MUTEX_NESTED, pool);
+}
+
+static switch_status_t parse(mm_atcf_settings_t *out, char *err, size_t err_len)
+{
+	switch_xml_t xml, cfg, settings, param;
+
+	memset(out, 0, sizeof(*out));
+	out->enabled = 1;
+
+	if (!(xml = switch_xml_open_cfg("atcf.conf", &cfg, NULL))) {
+		switch_snprintf(err, err_len, "atcf.conf not found");
+		return SWITCH_STATUS_FALSE;
+	}
+	if ((settings = switch_xml_child(cfg, "settings"))) {
+		for (param = switch_xml_child(settings, "param"); param; param = param->next) {
+			const char *name = switch_xml_attr_soft(param, "name");
+			const char *val = switch_xml_attr_soft(param, "value");
+			if (!strcasecmp(name, "local-stn-sr"))
+				switch_snprintf(out->local_stn_sr, sizeof(out->local_stn_sr), "%s", val);
+			else if (!strcasecmp(name, "network-gateway"))
+				switch_snprintf(out->network_gateway, sizeof(out->network_gateway), "%s", val);
+			else if (!strcasecmp(name, "enabled"))
+				out->enabled = switch_true(val);
+		}
+	}
+	switch_xml_free(xml);
+
+	if (zstr(out->local_stn_sr)) {
+		switch_snprintf(err, err_len, "local-stn-sr is required");
+		return SWITCH_STATUS_FALSE;
+	}
+	if (zstr(out->network_gateway)) {
+		switch_snprintf(err, err_len, "network-gateway is required");
+		return SWITCH_STATUS_FALSE;
+	}
+	return SWITCH_STATUS_SUCCESS;
+}
+
+switch_status_t mm_atcf_config_load(char *err, size_t err_len)
+{
+	mm_atcf_settings_t next;
+	switch_status_t st = parse(&next, err, err_len);
+	if (st != SWITCH_STATUS_SUCCESS) return st;
+	switch_mutex_lock(g.mx);
+	g.cur = next;
+	g.loaded = 1;
+	switch_mutex_unlock(g.mx);
+	return SWITCH_STATUS_SUCCESS;
+}
+
+void mm_atcf_config_get(mm_atcf_settings_t *out)
+{
+	switch_mutex_lock(g.mx);
+	*out = g.cur;
+	switch_mutex_unlock(g.mx);
+}
+
+const char *mm_atcf_config_source(void)
+{
+	return g.loaded ? "xml" : "none";
+}
