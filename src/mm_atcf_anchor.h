@@ -16,7 +16,7 @@ void mm_atcf_anchor_status(switch_stream_handle_t *stream);
  * leg), BYE the old access leg. Returns SUCCESS when swapped, when the IMPU was already
  * handed over (idempotent no-op, no second swap), or FALSE when no anchor for impu, the
  * anchor's access leg is already gone, or the uuid_bridge leg-swap itself failed (in which
- * case the still-good original access leg is left untouched). Implemented in Task 5. */
+ * case the still-good original access leg is left untouched). */
 switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const char *impu);
 uint32_t mm_atcf_anchor_handover_count(void);
 
