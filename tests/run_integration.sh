@@ -123,7 +123,12 @@ scenario_disabled() {
 	sed -i 's/enabled" value="true"/enabled" value="false"/' "$F"
 	start_fs
 	run_uac "+911140445022" "+911140445007" 2000
-	expect_rc 0 "disabled ATCF completes a plain pass-through call"
+	# Not expect_rc: sipp's own exit code is unreliable in this sandbox (a benign
+	# "Failed to delete FD from epoll" teardown error flips it to 1 even on calls
+	# that complete correctly, as seen in scenario_anchor/scenario_handover's own
+	# sipp runs). Check FreeSWITCH's own log for the generic origination-succeeded
+	# line instead -- a real signal, independent of sipp's flaky exit status.
+	expect_log "Originate Resulted in Success" "disabled ATCF completes a plain pass-through call"
 	if grep -q "MM_ATCF_ANCHOR register impu=sip:+911140445022" "$LOG"; then
 		FAIL=$((FAIL+1)); echo "FAIL: disabled ATCF must not anchor";
 	else
