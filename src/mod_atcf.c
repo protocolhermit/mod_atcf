@@ -76,13 +76,17 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 	}
 
 	/* Normal call: originate the fixed network leg, anchor with real media
-	 * (proxy_media=false) — that's the whole point of an ATGW. */
+	 * (proxy_media=false) — that's the whole point of an ATGW. The X-ATCF-Anchor header
+	 * is the I1 mutual-exclusion signal (design spec 2026-07-28): it tells mod_mmtel this
+	 * call's access leg is already anchored here, so its own SCC-AS anchor should defer
+	 * the SRVCC reason specifically (mod_mmtel narrows mm_anchor_needs() on this header,
+	 * not skip its whole anchor gate — ECT/TIR/PRBT/etc. are unaffected). */
 	{
 		switch_call_cause_t cause;
 		switch_core_session_t *peer = NULL;
-		char dialstr[256];
+		char dialstr[320];
 		switch_snprintf(dialstr, sizeof(dialstr),
-		    "{proxy_media=false,origination_caller_id_number=%s}sofia/gateway/%s/%s",
+		    "{proxy_media=false,origination_caller_id_number=%s,sip_h_X-ATCF-Anchor=true}sofia/gateway/%s/%s",
 		    pai, st.network_gateway, zstr(dest_num) ? "" : dest_num);
 		if (switch_ivr_originate(session, &peer, &cause, dialstr, 60, NULL, NULL, NULL, NULL, NULL,
 		                         SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS && peer) {

@@ -83,6 +83,7 @@
     <context name="callee">
       <extension name="answer_all">
         <condition field="destination_number" expression="^.*$">
+          <action application="log" data="INFO ATCF_FWD_HDR X-ATCF-Anchor=${sip_h_X-ATCF-Anchor}"/>
           <action application="answer"/>
           <action application="sleep" data="30000"/>
         </condition>
