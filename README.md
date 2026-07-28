@@ -47,8 +47,11 @@ comparing the Request-URI against `local-stn-sr`.
 - No multi-session (active + held) anchoring — one anchor slot per served IMPU.
 - No I1 interface to a home SCC AS — `local-stn-sr` is a static config value.
 - No charging continuity — no Diameter interface at all.
-- Self-contained: no interop with `mod_mmtel`'s `mm_anchor.c`. Running both anchors for the
-  same call would double-anchor media; that integration is a documented future item, not built.
+- Interops with `mod_mmtel`'s `mm_anchor.c` for SRVCC mutual exclusion only (a per-call
+  `X-ATCF-Anchor` header on the forwarded leg, honored on `mod_mmtel`'s already-trusted `isc`
+  interface — see `docs/superpowers/specs/2026-07-28-mod-atcf-mmtel-i1-integration-design.md`).
+  ECT/TIR/TIP/PRBT/ringback anchoring on the `mod_mmtel` side is independent of ATCF and
+  unaffected. STN-SR values remain static config on both sides — no dynamic negotiation.
 
 ## Test
 
