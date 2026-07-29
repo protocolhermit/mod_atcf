@@ -54,12 +54,38 @@ for i in $(seq 1 20); do fscli "atcf anchors" | grep -c 'slot[01] ' | grep -q '^
 NET0=$(fscli "atcf anchors" | sed -n 's/.*slot0 access=[^ ]* network=\([0-9a-f-]\{36\}\).*/\1/p' | head -1)
 fscli "uuid_hold $NET0" >/dev/null 2>&1
 sleep 1
+# Run stnsr in the background and extract the CS leg UUID from the handover log while it's
+# still in its pause() -- the CS leg dies shortly after that sipp process exits, so the
+# retrieve trigger below must land before then (same timing tests/run_integration.sh's
+# scenario_retrieve_multi requires, see its comment for why a synchronous sipp call here
+# would race the leg's teardown and never actually fire the retrieve).
 printf 'SEQUENTIAL\n+911140445030;;\n' > /tmp/atcf_fs/uac_stnsr_multi.csv
 sipp 127.0.0.1:5180 -sf "$DIR/sipp/uac_stnsr.xml" -inf /tmp/atcf_fs/uac_stnsr_multi.csv \
-	-m 1 -l 1 -timeout 60s -p 5167 >/dev/null 2>&1
-CSLEG=$(fscli "atcf anchors" | sed -n 's/.*slot[01] access=\([0-9a-f-]\{36\}\).*/\1/p' | head -1)
-fscli "uuid_hold $CSLEG" >/dev/null 2>&1
-sleep 1
+	-m 1 -l 1 -timeout 60s -p 5167 >/dev/null 2>&1 &
+STNSR_MULTI=$!
+CSLEG=""
+for i in $(seq 1 20); do
+	CSLEG=$(grep "MM_ATCF_HANDOVER swap.*sessions=2" /tmp/atcf_fs/log/freeswitch.log 2>/dev/null | sed -n 's/.*new_access=\([0-9a-f-]\{36\}\).*/\1/p' | tail -1)
+	[ -n "$CSLEG" ] && break
+	sleep 0.5
+done
+if [ -n "$CSLEG" ]; then
+	fscli "uuid_hold $CSLEG" >/dev/null 2>&1
+	# Valgrind instrumentation slows FreeSWITCH's own event dispatch considerably -- the
+	# plain (non-instrumented) integration test only needs 1s here, this needs much more.
+	sleep 5
+fi
+# Confirm the retrieve branch actually ran -- without this, a broken trigger would still
+# report "no leaks" while silently never exercising mm_atcf_anchor_on_hold's retrieve path.
+if ! grep -q "MM_ATCF_RETRIEVE" /tmp/atcf_fs/log/freeswitch.log 2>/dev/null; then
+	echo "FAIL: post-handover retrieve never fired during the valgrind exercise"
+	kill "$STNSR_MULTI" "$MULTI1" "$MULTI2" 2>/dev/null
+	fscli "unload mod_atcf"; sleep 2
+	fscli "fsctl shutdown now"
+	wait $FS
+	exit 1
+fi
+wait "$STNSR_MULTI" 2>/dev/null
 fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1
 kill "$MULTI1" "$MULTI2" 2>/dev/null; wait "$MULTI1" "$MULTI2" 2>/dev/null
 sleep 3
