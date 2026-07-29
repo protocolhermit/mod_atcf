@@ -266,6 +266,7 @@ void mm_atcf_anchor_on_hold(switch_event_t *event)
 				act->held = 1; held_s->held = 0;
 				switch_copy_string(impu, (const char *)k, sizeof(impu));
 				switch_mutex_unlock(g.mx);
+				switch_safe_free(hi);
 				goto retrieve;
 			}
 			matched = 1;  /* matched the condition but didn't retrieve; skip per-slot check */
@@ -281,6 +282,7 @@ void mm_atcf_anchor_on_hold(switch_event_t *event)
 					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
 					    "MM_ATCF_ANCHOR hold impu=%s slot%d held=%d\n", (const char *)k, i, held);
 					switch_mutex_unlock(g.mx);
+					switch_safe_free(hi);
 					return;
 				}
 			}
