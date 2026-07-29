@@ -220,6 +220,51 @@ scenario_multi_hold() {
 	stop_fs
 }
 
+scenario_retrieve_multi() {
+	start_fs
+	run_uac "+911140445020" "+911140445007" 9000 uac_call.xml 5165 &
+	local c1=$!
+	sleep 1
+	run_uac "+911140445020" "+911140445009" 9000 uac_call.xml 5166 &
+	local c2=$!
+	local i two=0
+	for i in $(seq 1 20); do
+		[ "$(fscli "atcf anchors" | grep -c 'slot[01] ')" -ge 2 ] && { two=1; break; }
+		sleep 0.5
+	done
+	if [ "$two" -eq 1 ]; then PASS=$((PASS+1)); echo "PASS: two anchored slots before retrieve test";
+	else FAIL=$((FAIL+1)); echo "FAIL: two slots never registered"; fi
+	local net0
+	net0=$(fscli "atcf anchors" | sed -n 's/.*slot0 access=[^ ]* network=\([0-9a-f-]\{36\}\).*/\1/p' | head -1)
+	fscli "uuid_hold $net0" >/dev/null 2>&1; sleep 1
+	# Run stnsr in the background so we can send retrieve during its pause()
+	run_stnsr "+911140445020" &
+	local stnsr_bg=$!
+	# Wait for handover to complete and extract CS leg UUID while stnsr is still pausing
+	local csleg
+	local i
+	for i in $(seq 1 20); do
+		csleg=$(grep "MM_ATCF_HANDOVER swap.*sessions=2" "$LOG" 2>/dev/null | sed -n 's/.*new_access=\([0-9a-f-]\{36\}\).*/\1/p' | tail -1)
+		[ -n "$csleg" ] && break
+		sleep 0.5
+	done
+	if [ -z "$csleg" ]; then
+		FAIL=$((FAIL+1)); echo "FAIL: could not extract CS leg UUID from handover log"
+		kill "$stnsr_bg" 2>/dev/null; wait "$stnsr_bg" 2>/dev/null
+		return
+	fi
+	expect_log "MM_ATCF_HANDOVER swap impu=sip:\+911140445020@atcf\.test.*sessions=2" \
+	           "two-session handover completes before retrieve"
+	# Now send uuid_unhold on the CS leg while stnsr is still in its pause() period
+	fscli "uuid_unhold $csleg" >/dev/null 2>&1
+	wait "$stnsr_bg" 2>/dev/null
+	expect_log "MM_ATCF_RETRIEVE impu=sip:\+911140445020@atcf\.test" \
+	           "post-handover retrieve re-bridges the parked network leg"
+	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
+	kill "$c1" "$c2" 2>/dev/null; wait "$c1" "$c2" 2>/dev/null
+	stop_fs
+}
+
 SCENARIOS="${*:-load}"
 for s in $SCENARIOS; do
 	fn="scenario_$s"

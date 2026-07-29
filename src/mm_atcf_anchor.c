@@ -242,24 +242,62 @@ void mm_atcf_anchor_on_hold(switch_event_t *event)
 	const char *uuid = switch_event_get_header(event, "Unique-ID");
 	int held = (event->event_id == SWITCH_EVENT_CHANNEL_HOLD);
 	switch_hash_index_t *hi;
+	char impu[256] = "", bring_network[64] = "", park_network[64] = "";
 	if (zstr(uuid)) return;
 
 	switch_mutex_lock(g.mx);
 	for (hi = switch_core_hash_first(g.tbl); hi; hi = switch_core_hash_next(&hi)) {
-		const void *k; void *v; mm_atcf_anchor_ent_t *e; int i;
+		const void *k; void *v; mm_atcf_anchor_ent_t *e;
+		mm_atcf_anchor_slot_t *act, *held_s;
+		int matched = 0;
 		switch_core_hash_this(hi, &k, NULL, &v);
 		e = (mm_atcf_anchor_ent_t *)v;
-		for (i = 0; i < 2; i++) {
-			mm_atcf_anchor_slot_t *s = &e->slot[i];
-			if (!s->used) continue;
-			if (!strcmp(s->access_uuid, uuid) || !strcmp(s->network_uuid, uuid)) {
-				s->held = held;
-				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
-				    "MM_ATCF_ANCHOR hold impu=%s slot%d held=%d\n", (const char *)k, i, held);
+
+		/* Shared-CS-leg retrieve: both slots point their access at this UUID (post-handover).
+		 * An UNHOLD there is a call swap, not a plain hold toggle -- bring the held network
+		 * leg up, park the active one. Mirrors mm_anchor_on_hold's retrieve branch
+		 * (mod_mmtel/src/mm_anchor.c:216-229). */
+		if (e->slot[0].used && e->slot[1].used &&
+		    !strcmp(e->slot[0].access_uuid, uuid) && !strcmp(e->slot[1].access_uuid, uuid)) {
+			pick_active_held(e, &act, &held_s);
+			if (!held && act && held_s) {
+				switch_copy_string(bring_network, held_s->network_uuid, sizeof(bring_network));
+				switch_copy_string(park_network, act->network_uuid, sizeof(park_network));
+				act->held = 1; held_s->held = 0;
+				switch_copy_string(impu, (const char *)k, sizeof(impu));
 				switch_mutex_unlock(g.mx);
-				return;
+				goto retrieve;
+			}
+			matched = 1;  /* matched the condition but didn't retrieve; skip per-slot check */
+		}
+
+		if (!matched) {
+			int i;
+			for (i = 0; i < 2; i++) {
+				mm_atcf_anchor_slot_t *s = &e->slot[i];
+				if (!s->used) continue;
+				if (!strcmp(s->access_uuid, uuid) || !strcmp(s->network_uuid, uuid)) {
+					s->held = held;
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+					    "MM_ATCF_ANCHOR hold impu=%s slot%d held=%d\n", (const char *)k, i, held);
+					switch_mutex_unlock(g.mx);
+					return;
+				}
 			}
 		}
 	}
 	switch_mutex_unlock(g.mx);
+	return;
+
+retrieve:
+	if (!zstr(bring_network) && !zstr(uuid)) {
+		switch_stream_handle_t s1 = { 0 };
+		char a[160];
+		SWITCH_STANDARD_STREAM(s1);
+		switch_snprintf(a, sizeof(a), "%s %s", bring_network, uuid);
+		switch_api_execute("uuid_bridge", a, NULL, &s1);
+		switch_safe_free(s1.data);
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+		    "MM_ATCF_RETRIEVE impu=%s bring=%s park=%s\n", impu, bring_network, park_network);
+	}
 }
