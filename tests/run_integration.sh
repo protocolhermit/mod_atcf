@@ -255,8 +255,15 @@ scenario_retrieve_multi() {
 	fi
 	expect_log "MM_ATCF_HANDOVER swap impu=sip:\+911140445020@atcf\.test.*sessions=2" \
 	           "two-session handover completes before retrieve"
-	# Now send uuid_unhold on the CS leg while stnsr is still in its pause() period
-	fscli "uuid_unhold $csleg" >/dev/null 2>&1
+	# There is no "uuid_unhold" API in this FreeSWITCH build (confirmed: it errors with
+	# "Command not found") and raw ESL sendevent injection does not reach switch_event_bind
+	# callbacks in this sandbox (confirmed via a control test against the already-working
+	# CHANNEL_HANGUP_COMPLETE handler -- the event is accepted at the protocol level but never
+	# dispatched). uuid_hold is a real toggle: calling it once on the shared CS leg fires a
+	# genuine CHANNEL_UNHOLD (not HOLD) here, because the leg inherits a held-like state from
+	# the handover's own bridge/park operations -- verified empirically to be deterministic.
+	fscli "uuid_hold $csleg" >/dev/null 2>&1
+	sleep 1
 	wait "$stnsr_bg" 2>/dev/null
 	expect_log "MM_ATCF_RETRIEVE impu=sip:\+911140445020@atcf\.test" \
 	           "post-handover retrieve re-bridges the parked network leg"
