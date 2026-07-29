@@ -4,9 +4,14 @@
 typedef struct {
 	char access_uuid[64];
 	char network_uuid[64];
+	int held;          /* 0 = active, 1 = held */
+	int handed_over;   /* 1 once this slot's access_uuid has been swapped onto a CS leg */
 	int used;
-	int handed_over;   /* 1 once a handover has swapped access_uuid onto a CS leg */
 	time_t created;
+} mm_atcf_anchor_slot_t;
+
+typedef struct {
+	mm_atcf_anchor_slot_t slot[2];
 } mm_atcf_anchor_ent_t;
 
 static struct {
@@ -16,6 +21,33 @@ static struct {
 } g;
 
 static volatile uint32_t g_handovers = 0;
+
+/* Pick the active and held slots. active = a used, held==0 slot (newest wins on a tie);
+ * held = the other used slot. Either may be NULL. A lone occupied slot is always promoted
+ * to active regardless of its held flag, so single-session transfer is unaffected by hold
+ * state -- matches mm_anchor.c's own pick_active_held (mod_mmtel/src/mm_anchor.c:28). */
+static void pick_active_held(mm_atcf_anchor_ent_t *e, mm_atcf_anchor_slot_t **act, mm_atcf_anchor_slot_t **held)
+{
+	int i;
+	*act = NULL; *held = NULL;
+	for (i = 0; i < 2; i++) {
+		mm_atcf_anchor_slot_t *s = &e->slot[i];
+		if (!s->used) continue;
+		if (!s->held) {
+			if (!*act || s->created >= (*act)->created) { if (*act) *held = *act; *act = s; }
+			else *held = s;
+		} else {
+			*held = s;
+		}
+	}
+	if (!*held && e->slot[0].used && e->slot[1].used && *act) {
+		mm_atcf_anchor_slot_t *other = (*act == &e->slot[0]) ? &e->slot[1] : &e->slot[0];
+		*held = other;
+	}
+	if (!*act && *held && (e->slot[0].used + e->slot[1].used) == 1) {
+		*act = *held; *held = NULL;
+	}
+}
 
 void mm_atcf_anchor_init(switch_memory_pool_t *pool)
 {
@@ -32,21 +64,36 @@ void mm_atcf_anchor_shutdown(void)
 void mm_atcf_anchor_register(const char *impu, const char *access_uuid, const char *network_uuid)
 {
 	mm_atcf_anchor_ent_t *e;
+	mm_atcf_anchor_slot_t *s = NULL;
+	int i, idx;
 	if (zstr(impu)) return;
 	switch_mutex_lock(g.mx);
 	if (!(e = switch_core_hash_find(g.tbl, impu))) {
 		e = switch_core_alloc(g.pool, sizeof(*e));
+		memset(e, 0, sizeof(*e));
 		switch_core_hash_insert(g.tbl, impu, e);
 	}
-	switch_set_string(e->access_uuid, switch_str_nil(access_uuid));
-	switch_set_string(e->network_uuid, switch_str_nil(network_uuid));
-	e->used = 1;
-	e->handed_over = 0;   /* register is only ever a fresh normal-call anchor, never a handover */
-	e->created = switch_epoch_time_now(NULL);
+	for (i = 0; i < 2; i++)
+		if (e->slot[i].used &&
+		    !strcmp(e->slot[i].access_uuid, switch_str_nil(access_uuid)) &&
+		    !strcmp(e->slot[i].network_uuid, switch_str_nil(network_uuid))) { s = &e->slot[i]; break; }
+	if (!s) for (i = 0; i < 2; i++) if (!e->slot[i].used) { s = &e->slot[i]; break; }
+	if (!s) {
+		s = (e->slot[0].created <= e->slot[1].created) ? &e->slot[0] : &e->slot[1];
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+		    "MM_ATCF_ANCHOR cap impu=%s dropping-oldest\n", impu);
+	}
+	switch_set_string(s->access_uuid, switch_str_nil(access_uuid));
+	switch_set_string(s->network_uuid, switch_str_nil(network_uuid));
+	s->held = 0;
+	s->handed_over = 0;
+	s->used = 1;
+	s->created = switch_epoch_time_now(NULL);
+	idx = (int)(s - e->slot);
 	switch_mutex_unlock(g.mx);
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
-	    "MM_ATCF_ANCHOR register impu=%s access=%s network=%s\n",
-	    impu, switch_str_nil(access_uuid), switch_str_nil(network_uuid));
+	    "MM_ATCF_ANCHOR register impu=%s slot%d access=%s network=%s\n",
+	    impu, idx, switch_str_nil(access_uuid), switch_str_nil(network_uuid));
 }
 
 void mm_atcf_anchor_on_hangup(switch_event_t *event)
@@ -54,17 +101,26 @@ void mm_atcf_anchor_on_hangup(switch_event_t *event)
 	const char *impu = switch_event_get_header(event, "variable_atcf_served_impu");
 	const char *uuid = switch_event_get_header(event, "Unique-ID");
 	mm_atcf_anchor_ent_t *e;
-	int evicted = 0;
+	int i, remaining = 0, evicted_slot = -1;
 	if (!switch_true(switch_event_get_header(event, "variable_atcf_anchor")) || zstr(impu)) return;
 	switch_mutex_lock(g.mx);
-	if ((e = switch_core_hash_find(g.tbl, impu)) && e->used && !zstr(uuid) &&
-	    (!strcmp(e->access_uuid, uuid) || !strcmp(e->network_uuid, uuid))) {
-		switch_core_hash_delete(g.tbl, impu);
-		evicted = 1;
+	if ((e = switch_core_hash_find(g.tbl, impu))) {
+		for (i = 0; i < 2; i++) {
+			mm_atcf_anchor_slot_t *s = &e->slot[i];
+			if (!s->used) continue;
+			if (!zstr(uuid) && (!strcmp(s->access_uuid, uuid) || !strcmp(s->network_uuid, uuid))) {
+				s->used = 0;
+				evicted_slot = i;
+			} else {
+				remaining++;
+			}
+		}
+		if (!remaining) switch_core_hash_delete(g.tbl, impu);
 	}
 	switch_mutex_unlock(g.mx);
-	if (evicted)
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "MM_ATCF_ANCHOR evict impu=%s\n", impu);
+	if (evicted_slot >= 0)
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+		    "MM_ATCF_ANCHOR evict impu=%s slot%d remaining=%d\n", impu, evicted_slot, remaining);
 }
 
 void mm_atcf_anchor_status(switch_stream_handle_t *stream)
@@ -73,13 +129,16 @@ void mm_atcf_anchor_status(switch_stream_handle_t *stream)
 	int n = 0;
 	switch_mutex_lock(g.mx);
 	for (hi = switch_core_hash_first(g.tbl); hi; hi = switch_core_hash_next(&hi)) {
-		const void *k; void *v; mm_atcf_anchor_ent_t *e;
+		const void *k; void *v; mm_atcf_anchor_ent_t *e; int i;
 		switch_core_hash_this(hi, &k, NULL, &v);
 		e = (mm_atcf_anchor_ent_t *)v;
-		if (!e->used) continue;
-		stream->write_function(stream, "anchor impu=%s access=%s network=%s\n",
-		    (const char *)k, e->access_uuid, e->network_uuid);
-		n++;
+		for (i = 0; i < 2; i++) {
+			mm_atcf_anchor_slot_t *s = &e->slot[i];
+			if (!s->used) continue;
+			stream->write_function(stream, "anchor impu=%s slot%d access=%s network=%s held=%d\n",
+			    (const char *)k, i, s->access_uuid, s->network_uuid, s->held);
+			n++;
+		}
 	}
 	switch_mutex_unlock(g.mx);
 	stream->write_function(stream, "anchors: %d\n", n);
@@ -89,35 +148,42 @@ switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const ch
 {
 	const char *new_leg = switch_core_session_get_uuid(session);
 	mm_atcf_anchor_ent_t *e;
-	char old_access[64] = "", network[64] = "";
-	int handed_over = 0;
-	switch_stream_handle_t s1 = { 0 }, s2 = { 0 };
+	mm_atcf_anchor_slot_t *act, *held_s;
+	char act_access[64] = "", act_network[64] = "";
+	char held_access[64] = "", held_network[64] = "";
+	int have_held = 0, already_handed_over = 0;
+	switch_stream_handle_t s1 = { 0 };
 
 	switch_mutex_lock(g.mx);
-	if ((e = switch_core_hash_find(g.tbl, impu)) && e->used) {
-		switch_copy_string(old_access, e->access_uuid, sizeof(old_access));
-		switch_copy_string(network, e->network_uuid, sizeof(network));
-		handed_over = e->handed_over;
+	if ((e = switch_core_hash_find(g.tbl, impu))) {
+		pick_active_held(e, &act, &held_s);
+		if (act) {
+			switch_copy_string(act_access, act->access_uuid, sizeof(act_access));
+			switch_copy_string(act_network, act->network_uuid, sizeof(act_network));
+			already_handed_over = act->handed_over;
+		}
+		if (held_s) {
+			have_held = 1;
+			switch_copy_string(held_access, held_s->access_uuid, sizeof(held_access));
+			switch_copy_string(held_network, held_s->network_uuid, sizeof(held_network));
+		}
 	}
 	switch_mutex_unlock(g.mx);
 
-	if (zstr(old_access)) {
+	if (zstr(act_access)) {
 		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
 		    "MM_ATCF_HANDOVER reject reason=no-anchor impu=%s\n", impu);
 		return SWITCH_STATUS_FALSE;   /* caller answers 404 */
 	}
 
-	if (handed_over) {
-		/* design §6: a retransmitted/duplicate handover INVITE for an IMPU that has
-		 * already been swapped onto a CS leg must be idempotent -- no second
-		 * uuid_bridge/uuid_kill against the CS leg the first handover just installed. */
+	if (already_handed_over) {
 		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE,
 		    "MM_ATCF_HANDOVER noop reason=already-handed-over impu=%s\n", impu);
 		return SWITCH_STATUS_SUCCESS;
 	}
 
 	{
-		switch_core_session_t *chk = switch_core_session_locate(old_access);
+		switch_core_session_t *chk = switch_core_session_locate(act_access);
 		if (!chk) {
 			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
 			    "MM_ATCF_HANDOVER reject reason=stale-anchor impu=%s\n", impu);
@@ -127,11 +193,9 @@ switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const ch
 	}
 
 	SWITCH_STANDARD_STREAM(s1);
-	{ char a[160]; switch_snprintf(a, sizeof(a), "%s %s", network, new_leg);
+	{ char a[160]; switch_snprintf(a, sizeof(a), "%s %s", act_network, new_leg);
 	  switch_api_execute("uuid_bridge", a, NULL, &s1); }
 	if (!(s1.data && !strncasecmp((char *)s1.data, "+OK", 3))) {
-		/* design §6: leg-swap failure must not tear down the still-good original
-		 * access leg -- skip uuid_kill entirely and leave the anchor untouched. */
 		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
 		    "MM_ATCF_HANDOVER reject reason=bridge-failed impu=%s\n", impu);
 		switch_safe_free(s1.data);
@@ -139,20 +203,35 @@ switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const ch
 	}
 	switch_safe_free(s1.data);
 
-	SWITCH_STANDARD_STREAM(s2);
-	switch_api_execute("uuid_kill", old_access, NULL, &s2);
-	switch_safe_free(s2.data);
+	{ switch_stream_handle_t s2 = { 0 }; SWITCH_STANDARD_STREAM(s2);
+	  switch_api_execute("uuid_kill", act_access, NULL, &s2);
+	  switch_safe_free(s2.data); }
+
+	if (have_held) {
+		/* No re-bridge: the CS leg only has room for the active call. Just BYE the held
+		 * slot's old PS access leg; its network leg is left parked -- same mechanism
+		 * mm_anchor.c's held-slot handling already relies on (mod_mmtel/src/mm_anchor.c:463). */
+		switch_stream_handle_t s3 = { 0 }; SWITCH_STANDARD_STREAM(s3);
+		switch_api_execute("uuid_kill", held_access, NULL, &s3);
+		switch_safe_free(s3.data);
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE,
+		    "MM_ATCF_HANDOVER held-anchor impu=%s network=%s parked=1\n", impu, held_network);
+	}
 
 	switch_mutex_lock(g.mx);
 	if ((e = switch_core_hash_find(g.tbl, impu))) {
-		switch_set_string(e->access_uuid, new_leg);
-		e->handed_over = 1;
+		int i;
+		for (i = 0; i < 2; i++) if (e->slot[i].used) {
+			switch_set_string(e->slot[i].access_uuid, new_leg);
+			e->slot[i].handed_over = 1;
+		}
 	}
 	switch_mutex_unlock(g.mx);
 
 	g_handovers++;
 	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE,
-	    "MM_ATCF_HANDOVER swap impu=%s network=%s new_access=%s\n", impu, network, new_leg);
+	    "MM_ATCF_HANDOVER swap impu=%s network=%s new_access=%s sessions=%d\n",
+	    impu, act_network, new_leg, have_held ? 2 : 1);
 	return SWITCH_STATUS_SUCCESS;
 }
 

@@ -148,6 +148,51 @@ scenario_disabled() {
 	mv "$F.bak" "$F"
 }
 
+scenario_multi_slot() {
+	start_fs
+	run_uac "+911140445020" "+911140445007" 9000 uac_call.xml 5165 &
+	local c1=$!
+	sleep 1
+	run_uac "+911140445020" "+911140445009" 9000 uac_call.xml 5166 &
+	local c2=$!
+	local i two=0
+	for i in $(seq 1 20); do
+		[ "$(fscli "atcf anchors" | grep -c 'slot[01] ')" -ge 2 ] && { two=1; break; }
+		sleep 0.5
+	done
+	if [ "$two" -eq 1 ]; then PASS=$((PASS+1)); echo "PASS: two anchored slots for one impu";
+	else FAIL=$((FAIL+1)); echo "FAIL: two slots never registered"; fi
+	expect_api "atcf anchors" "anchors: 2" "anchor count reflects two occupied slots"
+	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
+	kill "$c1" "$c2" 2>/dev/null; wait "$c1" "$c2" 2>/dev/null
+	stop_fs
+}
+
+scenario_handover_multi() {
+	start_fs
+	run_uac "+911140445020" "+911140445007" 9000 uac_call.xml 5165 &
+	local c1=$!
+	sleep 1
+	run_uac "+911140445020" "+911140445009" 9000 uac_call.xml 5166 &
+	local c2=$!
+	local i two=0
+	for i in $(seq 1 20); do
+		[ "$(fscli "atcf anchors" | grep -c 'slot[01] ')" -ge 2 ] && { two=1; break; }
+		sleep 0.5
+	done
+	if [ "$two" -eq 1 ]; then PASS=$((PASS+1)); echo "PASS: two anchored slots before handover";
+	else FAIL=$((FAIL+1)); echo "FAIL: two slots never registered"; fi
+	run_stnsr "+911140445020"
+	expect_log "MM_ATCF_HANDOVER swap impu=sip:\+911140445020@atcf\.test.*sessions=2" \
+	           "two-session handover swaps the active call"
+	expect_log "MM_ATCF_HANDOVER held-anchor impu=sip:\+911140445020@atcf\.test.*parked=1" \
+	           "held call re-anchored, network leg parked"
+	expect_api "atcf anchors" "anchors: 2" "both slots survive the swap, sharing the new CS leg"
+	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
+	kill "$c1" "$c2" 2>/dev/null; wait "$c1" "$c2" 2>/dev/null
+	stop_fs
+}
+
 SCENARIOS="${*:-load}"
 for s in $SCENARIOS; do
 	fn="scenario_$s"

@@ -6,15 +6,28 @@ void mm_atcf_anchor_init(switch_memory_pool_t *pool);
 void mm_atcf_anchor_shutdown(void);
 
 /* Register a freshly-anchored call: access_uuid is the served UE's leg (swappable at
- * handover), network_uuid is the fixed network-facing leg (never re-bridged). */
+ * handover), network_uuid is the fixed network-facing leg (never re-bridged except at
+ * handover, and even then only the active slot's is). Fills the first free slot for this
+ * impu, or updates in place if this exact {access,network} pair is already registered
+ * (idempotent). Up to two concurrent slots per impu (active + held); a third registration
+ * reuses the oldest slot and logs "MM_ATCF_ANCHOR cap ... dropping-oldest". */
 void mm_atcf_anchor_register(const char *impu, const char *access_uuid, const char *network_uuid);
 
 void mm_atcf_anchor_on_hangup(switch_event_t *event);
+
+/* CHANNEL_HOLD / CHANNEL_UNHOLD: flip the held flag on the slot whose access or network leg
+ * matches this event's Unique-ID. Post-handover (both slots share one access uuid), an
+ * UNHOLD is instead treated as a call swap: the held slot's network leg re-bridges onto the
+ * shared access leg and the previously-active slot's network leg is left parked. */
+void mm_atcf_anchor_on_hold(switch_event_t *event);
+
 void mm_atcf_anchor_status(switch_stream_handle_t *stream);
 
-/* SRVCC handover: re-bridge the anchored network leg onto `session` (the just-arrived CS
- * leg), BYE the old access leg. Returns SUCCESS when swapped, when the IMPU was already
- * handed over (idempotent no-op, no second swap), or FALSE when no anchor for impu, the
+/* SRVCC handover: re-bridge the anchored network leg(s) onto `session` (the just-arrived CS
+ * leg), BYE the old access leg(s). With two occupied slots, the active slot's network leg is
+ * re-bridged onto the CS leg and the held slot's network leg is left parked (no re-bridge --
+ * the CS leg carries only the active call). Returns SUCCESS when swapped, when the impu was
+ * already handed over (idempotent no-op), or FALSE when there is no anchor for impu, the
  * anchor's access leg is already gone, or the uuid_bridge leg-swap itself failed (in which
  * case the still-good original access leg is left untouched). */
 switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const char *impu);
