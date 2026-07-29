@@ -44,7 +44,10 @@ comparing the Request-URI against `local-stn-sr`.
 
 - Reverse / emergency / video / alerting-phase access transfer are not implemented (deferred,
   see design spec §8).
-- No multi-session (active + held) anchoring — one anchor slot per served IMPU.
+- Multi-session (active + held) anchoring is implemented (2026-07-29): one STN-SR transfers
+  both an active and a held call, and the subscriber can swap between them post-handover on
+  the shared CS leg. Still capped at two concurrent slots per IMPU — see
+  `docs/superpowers/specs/2026-07-29-mod-atcf-multisession-design.md`.
 - No I1 interface to a home SCC AS — `local-stn-sr` is a static config value.
 - No charging continuity — no Diameter interface at all.
 - Interops with `mod_mmtel`'s `mm_anchor.c` for SRVCC mutual exclusion only (a per-call
@@ -57,6 +60,6 @@ comparing the Request-URI against `local-stn-sr`.
 
 ```
 make && make install
-bash tests/run_integration.sh load config anchor handover handover_unknown handover_race disabled
+bash tests/run_integration.sh load config anchor handover handover_unknown handover_race disabled multi_slot multi_hold handover_multi retrieve_multi multi_cap
 bash tests/run_valgrind.sh
 ```
