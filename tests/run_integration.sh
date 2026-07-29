@@ -242,7 +242,6 @@ scenario_retrieve_multi() {
 	local stnsr_bg=$!
 	# Wait for handover to complete and extract CS leg UUID while stnsr is still pausing
 	local csleg
-	local i
 	for i in $(seq 1 20); do
 		csleg=$(grep "MM_ATCF_HANDOVER swap.*sessions=2" "$LOG" 2>/dev/null | sed -n 's/.*new_access=\([0-9a-f-]\{36\}\).*/\1/p' | tail -1)
 		[ -n "$csleg" ] && break
@@ -251,6 +250,9 @@ scenario_retrieve_multi() {
 	if [ -z "$csleg" ]; then
 		FAIL=$((FAIL+1)); echo "FAIL: could not extract CS leg UUID from handover log"
 		kill "$stnsr_bg" 2>/dev/null; wait "$stnsr_bg" 2>/dev/null
+		fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
+		kill "$c1" "$c2" 2>/dev/null; wait "$c1" "$c2" 2>/dev/null
+		stop_fs
 		return
 	fi
 	expect_log "MM_ATCF_HANDOVER swap impu=sip:\+911140445020@atcf\.test.*sessions=2" \
