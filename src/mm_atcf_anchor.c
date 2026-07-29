@@ -236,3 +236,30 @@ switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const ch
 }
 
 uint32_t mm_atcf_anchor_handover_count(void) { return g_handovers; }
+
+void mm_atcf_anchor_on_hold(switch_event_t *event)
+{
+	const char *uuid = switch_event_get_header(event, "Unique-ID");
+	int held = (event->event_id == SWITCH_EVENT_CHANNEL_HOLD);
+	switch_hash_index_t *hi;
+	if (zstr(uuid)) return;
+
+	switch_mutex_lock(g.mx);
+	for (hi = switch_core_hash_first(g.tbl); hi; hi = switch_core_hash_next(&hi)) {
+		const void *k; void *v; mm_atcf_anchor_ent_t *e; int i;
+		switch_core_hash_this(hi, &k, NULL, &v);
+		e = (mm_atcf_anchor_ent_t *)v;
+		for (i = 0; i < 2; i++) {
+			mm_atcf_anchor_slot_t *s = &e->slot[i];
+			if (!s->used) continue;
+			if (!strcmp(s->access_uuid, uuid) || !strcmp(s->network_uuid, uuid)) {
+				s->held = held;
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+				    "MM_ATCF_ANCHOR hold impu=%s slot%d held=%d\n", (const char *)k, i, held);
+				switch_mutex_unlock(g.mx);
+				return;
+			}
+		}
+	}
+	switch_mutex_unlock(g.mx);
+}

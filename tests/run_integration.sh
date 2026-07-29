@@ -193,6 +193,33 @@ scenario_handover_multi() {
 	stop_fs
 }
 
+scenario_multi_hold() {
+	start_fs
+	run_uac "+911140445020" "+911140445007" 9000 uac_call.xml 5165 &
+	local c1=$!
+	sleep 1
+	run_uac "+911140445020" "+911140445009" 9000 uac_call.xml 5166 &
+	local c2=$!
+	local i two=0
+	for i in $(seq 1 20); do
+		[ "$(fscli "atcf anchors" | grep -c 'slot[01] ')" -ge 2 ] && { two=1; break; }
+		sleep 0.5
+	done
+	if [ "$two" -eq 1 ]; then PASS=$((PASS+1)); echo "PASS: two anchored slots before hold";
+	else FAIL=$((FAIL+1)); echo "FAIL: two slots never registered"; fi
+	# Hold via the network (isc-facing) leg, not the sipp-facing access leg: uuid_hold on the
+	# access leg triggers a re-INVITE sipp rejects, tearing the call down (same gotcha
+	# mod_mmtel's own multi-session test documents — project memory mmtel-srvcc-test-harness).
+	local net0
+	net0=$(fscli "atcf anchors" | sed -n 's/.*slot0 access=[^ ]* network=\([0-9a-f-]\{36\}\).*/\1/p' | head -1)
+	fscli "uuid_hold $net0" >/dev/null 2>&1; sleep 1
+	expect_log "MM_ATCF_ANCHOR hold impu=sip:\+911140445020@atcf\.test slot0 held=1" "hold event flips slot0 to held"
+	expect_api "atcf anchors" "held=1" "held slot shown in anchors"
+	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
+	kill "$c1" "$c2" 2>/dev/null; wait "$c1" "$c2" 2>/dev/null
+	stop_fs
+}
+
 SCENARIOS="${*:-load}"
 for s in $SCENARIOS; do
 	fn="scenario_$s"

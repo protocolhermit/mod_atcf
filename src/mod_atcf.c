@@ -141,6 +141,8 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_atcf_load)
 
 	mm_atcf_anchor_init(pool);
 	switch_event_bind("mod_atcf", SWITCH_EVENT_CHANNEL_HANGUP_COMPLETE, NULL, mm_atcf_anchor_on_hangup, NULL);
+	switch_event_bind("mod_atcf", SWITCH_EVENT_CHANNEL_HOLD,   NULL, mm_atcf_anchor_on_hold, NULL);
+	switch_event_bind("mod_atcf", SWITCH_EVENT_CHANNEL_UNHOLD, NULL, mm_atcf_anchor_on_hold, NULL);
 
 	SWITCH_ADD_APP(app_interface, "atcf_inbound", "ATCF inbound access-leg pipeline",
 	               "Anchor the access leg and recognize SRVCC handover requests",
@@ -155,6 +157,7 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_atcf_load)
 SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_atcf_shutdown)
 {
 	switch_event_unbind_callback(mm_atcf_anchor_on_hangup);
+	switch_event_unbind_callback(mm_atcf_anchor_on_hold);
 	mm_atcf_anchor_shutdown();
 	return SWITCH_STATUS_SUCCESS;
 }
