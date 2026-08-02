@@ -101,15 +101,22 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 		switch_snprintf(dialstr, sizeof(dialstr),
 		    "{proxy_media=false,origination_caller_id_number=%s,sip_h_X-ATCF-Anchor=true}sofia/gateway/%s/%s",
 		    pai, st.network_gateway, zstr(dest_num) ? "" : dest_num);
+		/* Set before originate (not after success) so a CHANNEL_PROGRESS during ringing can
+		 * still find these vars and register a provisional anchor slot -- switch_ivr_originate
+		 * blocks until answer, so waiting until it returns would leave a ringing call
+		 * untransferable (the alerting-phase gap). */
+		switch_channel_set_variable(channel, "atcf_anchor", "true");
+		switch_channel_set_variable(channel, "atcf_served_impu", impu);
+		switch_channel_set_variable(channel, "atcf_pending", "true");
 		if (switch_ivr_originate(session, &peer, &cause, dialstr, 60, NULL, NULL, NULL, NULL, NULL,
 		                         SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS && peer) {
-			switch_channel_set_variable(channel, "atcf_anchor", "true");
-			switch_channel_set_variable(channel, "atcf_served_impu", impu);
+			switch_channel_set_variable(channel, "atcf_pending", NULL);
 			mm_atcf_anchor_register(impu, switch_core_session_get_uuid(session),
-			                        switch_core_session_get_uuid(peer));
+			                        switch_core_session_get_uuid(peer), 0);
 			switch_ivr_multi_threaded_bridge(session, peer, NULL, NULL, NULL);
 			switch_core_session_rwunlock(peer);
 		} else {
+			switch_channel_set_variable(channel, "atcf_pending", NULL);
 			switch_channel_hangup(channel, SWITCH_CAUSE_NO_ROUTE_DESTINATION);
 		}
 	}
@@ -158,6 +165,8 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_atcf_load)
 	switch_event_bind("mod_atcf", SWITCH_EVENT_CHANNEL_HANGUP_COMPLETE, NULL, mm_atcf_anchor_on_hangup, NULL);
 	switch_event_bind("mod_atcf", SWITCH_EVENT_CHANNEL_HOLD,   NULL, mm_atcf_anchor_on_hold, NULL);
 	switch_event_bind("mod_atcf", SWITCH_EVENT_CHANNEL_UNHOLD, NULL, mm_atcf_anchor_on_hold, NULL);
+	switch_event_bind("mod_atcf", SWITCH_EVENT_CHANNEL_PROGRESS,       NULL, mm_atcf_anchor_on_progress, NULL);
+	switch_event_bind("mod_atcf", SWITCH_EVENT_CHANNEL_PROGRESS_MEDIA, NULL, mm_atcf_anchor_on_progress, NULL);
 
 	SWITCH_ADD_APP(app_interface, "atcf_inbound", "ATCF inbound access-leg pipeline",
 	               "Anchor the access leg and recognize SRVCC handover requests",
@@ -173,6 +182,7 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_atcf_shutdown)
 {
 	switch_event_unbind_callback(mm_atcf_anchor_on_hangup);
 	switch_event_unbind_callback(mm_atcf_anchor_on_hold);
+	switch_event_unbind_callback(mm_atcf_anchor_on_progress);
 	mm_atcf_anchor_shutdown();
 	return SWITCH_STATUS_SUCCESS;
 }

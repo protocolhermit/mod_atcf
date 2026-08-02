@@ -84,6 +84,14 @@
       </extension>
     </context>
     <context name="callee">
+      <extension name="ring_delay">
+        <condition field="destination_number" expression="^\+911140445050$">
+          <action application="ring_ready"/>
+          <action application="sleep" data="6000"/>
+          <action application="answer"/>
+          <action application="sleep" data="30000"/>
+        </condition>
+      </extension>
       <extension name="answer_all">
         <condition field="destination_number" expression="^.*$">
           <action application="log" data="INFO ATCF_FWD_HDR X-ATCF-Anchor=${sip_h_X-ATCF-Anchor}"/>

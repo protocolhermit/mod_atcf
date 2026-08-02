@@ -6,6 +6,7 @@ typedef struct {
 	char network_uuid[64];
 	int held;          /* 0 = active, 1 = held */
 	int handed_over;   /* 1 once this slot's access_uuid has been swapped onto a CS leg */
+	int provisional;   /* 1 = registered pre-answer (alerting-phase), cleared at real answer */
 	int used;
 	time_t created;
 } mm_atcf_anchor_slot_t;
@@ -63,7 +64,8 @@ void mm_atcf_anchor_shutdown(void)
 	if (g.tbl) { switch_core_hash_destroy(&g.tbl); g.tbl = NULL; }
 }
 
-void mm_atcf_anchor_register(const char *impu, const char *access_uuid, const char *network_uuid)
+void mm_atcf_anchor_register(const char *impu, const char *access_uuid, const char *network_uuid,
+                             int provisional)
 {
 	mm_atcf_anchor_ent_t *e;
 	mm_atcf_anchor_slot_t *s = NULL;
@@ -89,13 +91,14 @@ void mm_atcf_anchor_register(const char *impu, const char *access_uuid, const ch
 	switch_set_string(s->network_uuid, switch_str_nil(network_uuid));
 	s->held = 0;
 	s->handed_over = 0;
+	s->provisional = provisional;
 	s->used = 1;
 	s->created = switch_epoch_time_now(NULL);
 	idx = (int)(s - e->slot);
 	switch_mutex_unlock(g.mx);
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
-	    "MM_ATCF_ANCHOR register impu=%s slot%d access=%s network=%s\n",
-	    impu, idx, switch_str_nil(access_uuid), switch_str_nil(network_uuid));
+	    "MM_ATCF_ANCHOR register impu=%s slot%d access=%s network=%s provisional=%d\n",
+	    impu, idx, switch_str_nil(access_uuid), switch_str_nil(network_uuid), provisional);
 }
 
 void mm_atcf_anchor_on_hangup(switch_event_t *event)
@@ -137,8 +140,8 @@ void mm_atcf_anchor_status(switch_stream_handle_t *stream)
 		for (i = 0; i < 2; i++) {
 			mm_atcf_anchor_slot_t *s = &e->slot[i];
 			if (!s->used) continue;
-			stream->write_function(stream, "anchor impu=%s slot%d access=%s network=%s held=%d\n",
-			    (const char *)k, i, s->access_uuid, s->network_uuid, s->held);
+			stream->write_function(stream, "anchor impu=%s slot%d access=%s network=%s held=%d provisional=%d\n",
+			    (const char *)k, i, s->access_uuid, s->network_uuid, s->held, s->provisional);
 			n++;
 		}
 	}
@@ -309,5 +312,51 @@ retrieve:
 		switch_safe_free(s1.data);
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
 		    "MM_ATCF_RETRIEVE impu=%s bring=%s park=%s\n", impu, bring_network, park_network);
+	}
+}
+
+/* CHANNEL_PROGRESS / CHANNEL_PROGRESS_MEDIA: register a provisional slot the first time a
+ * pending anchored call reaches early dialog, so an STN-SR arriving before answer can still
+ * find an anchor to transfer.
+ *
+ * Verified empirically (atcf sandbox, blocking switch_ivr_originate flow used by
+ * atcf_inbound_function): the served UE's own a-leg does NOT have Other-Leg-Unique-ID
+ * populated at CHANNEL_PROGRESS time -- FreeSWITCH only bonds that pointer at bridge/answer.
+ * But the ORIGINATED network b-leg's own CHANNEL_PROGRESS DOES carry Other-Leg-Unique-ID
+ * pointing back at the a-leg, well before answer. Since atcf_pending/atcf_served_impu are
+ * set only on the a-leg's channel (by atcf_inbound_function), the b-leg's event headers never
+ * carry them either. So: try the native (single-event) path first; if that misses, locate the
+ * OTHER leg via Other-Leg-Unique-ID and read the anchor vars directly off its channel -- this
+ * is exactly the b-leg-progress case observed. Mirrors mm_anchor_on_progress's identical
+ * fallback in mod_mmtel (mod_mmtel/src/mm_anchor.c:274-313). */
+void mm_atcf_anchor_on_progress(switch_event_t *event)
+{
+	const char *pending = switch_event_get_header(event, "variable_atcf_pending");
+	const char *impu = switch_event_get_header(event, "variable_atcf_served_impu");
+	const char *access_uuid = switch_event_get_header(event, "Unique-ID");
+	const char *network_uuid = switch_event_get_header(event, "Other-Leg-Unique-ID");
+
+	if (switch_true(pending) && !zstr(impu) && !zstr(access_uuid) && !zstr(network_uuid)) {
+		mm_atcf_anchor_register(impu, access_uuid, network_uuid, 1);
+		return;
+	}
+
+	if (!zstr(access_uuid) && !zstr(network_uuid)) {
+		switch_core_session_t *a_sess = switch_core_session_locate(network_uuid);
+		if (a_sess) {
+			switch_channel_t *ac = switch_core_session_get_channel(a_sess);
+			if (switch_true(switch_channel_get_variable(ac, "atcf_pending"))) {
+				char impu_buf[256];
+				switch_set_string(impu_buf, switch_str_nil(switch_channel_get_variable(ac, "atcf_served_impu")));
+				switch_core_session_rwunlock(a_sess);
+				/* network_uuid held the a-leg's own uuid (Other-Leg-Unique-ID); access_uuid
+				 * held this event's own leg, the network b-leg -- register with roles as the
+				 * rest of the anchor table expects: access_uuid first, network_uuid second. */
+				if (!zstr(impu_buf))
+					mm_atcf_anchor_register(impu_buf, network_uuid, access_uuid, 1);
+				return;
+			}
+			switch_core_session_rwunlock(a_sess);
+		}
 	}
 }

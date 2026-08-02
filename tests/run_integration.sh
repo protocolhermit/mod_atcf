@@ -320,6 +320,25 @@ scenario_reverse() {
 	stop_fs
 }
 
+scenario_alerting() {
+	start_fs
+	run_uac "+911140445041" "+911140445050" 8000 uac_call.xml 5165 &
+	local c1=$!
+	local i prov=0
+	for i in $(seq 1 20); do
+		grep -qE "MM_ATCF_ANCHOR register impu=sip:\+911140445041@atcf\.test.*provisional=1" "$LOG" && { prov=1; break; }
+		sleep 0.5
+	done
+	if [ "$prov" -eq 1 ]; then PASS=$((PASS+1)); echo "PASS: provisional slot registered while ringing";
+	else FAIL=$((FAIL+1)); echo "FAIL: no provisional registration seen before answer"; fi
+	run_stnsr "+911140445041"
+	expect_log "MM_ATCF_HANDOVER swap impu=sip:\+911140445041@atcf\.test" \
+	           "alerting-phase handover swap executed before answer"
+	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
+	kill "$c1" 2>/dev/null; wait "$c1" 2>/dev/null
+	stop_fs
+}
+
 SCENARIOS="${*:-load}"
 for s in $SCENARIOS; do
 	fn="scenario_$s"

@@ -11,7 +11,12 @@ void mm_atcf_anchor_shutdown(void);
  * impu, or updates in place if this exact {access,network} pair is already registered
  * (idempotent). Up to two concurrent slots per impu (active + held); a third registration
  * reuses the oldest slot and logs "MM_ATCF_ANCHOR cap ... dropping-oldest". */
-void mm_atcf_anchor_register(const char *impu, const char *access_uuid, const char *network_uuid);
+/* provisional: 1 for a pre-answer (alerting-phase) registration made from a CHANNEL_PROGRESS
+ * event; the later post-answer registration for the same {access,network} pair updates the
+ * same slot in place (idempotent match) and passes 0, clearing the flag. */
+void mm_atcf_anchor_register(const char *impu, const char *access_uuid, const char *network_uuid,
+                             int provisional);
+void mm_atcf_anchor_on_progress(switch_event_t *event);
 
 void mm_atcf_anchor_on_hangup(switch_event_t *event);
 
