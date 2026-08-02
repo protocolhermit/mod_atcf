@@ -3,6 +3,8 @@
 #include "mm_atcf_config.h"
 #include "mm_atcf_anchor.h"
 #include "mm_atcf_util.h"
+#include "mm_atcf_redis.h"
+#include "mm_atcf_policy.h"
 
 SWITCH_MODULE_LOAD_FUNCTION(mod_atcf_load);
 SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_atcf_shutdown);
@@ -27,6 +29,25 @@ static void clean_identity(const char *raw, char *out, size_t len)
 	switch_snprintf(out, len, "%s", buf);
 }
 
+static void pass_through(switch_core_session_t *session, const char *dest_num)
+{
+	switch_channel_t *channel = switch_core_session_get_channel(session);
+	mm_atcf_settings_t st;
+	switch_call_cause_t cause;
+	switch_core_session_t *peer = NULL;
+	char dialstr[256];
+	mm_atcf_config_get(&st);
+	switch_snprintf(dialstr, sizeof(dialstr), "sofia/gateway/%s/%s",
+	    st.network_gateway, zstr(dest_num) ? "" : dest_num);
+	if (switch_ivr_originate(session, &peer, &cause, dialstr, 60, NULL, NULL, NULL, NULL, NULL,
+	                         SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS && peer) {
+		switch_ivr_multi_threaded_bridge(session, peer, NULL, NULL, NULL);
+		switch_core_session_rwunlock(peer);
+	} else {
+		switch_channel_hangup(channel, SWITCH_CAUSE_NO_ROUTE_DESTINATION);
+	}
+}
+
 SWITCH_STANDARD_APP(atcf_inbound_function)
 {
 	switch_channel_t *channel = switch_core_session_get_channel(session);
@@ -47,18 +68,7 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 	dest_num = switch_channel_get_variable(channel, "destination_number");
 
 	if (!st.enabled) {   /* pass-through: bridge to the network gateway, no anchor */
-		switch_call_cause_t cause;
-		switch_core_session_t *peer = NULL;
-		char dialstr[256];
-		switch_snprintf(dialstr, sizeof(dialstr), "sofia/gateway/%s/%s",
-		    st.network_gateway, zstr(dest_num) ? "" : dest_num);
-		if (switch_ivr_originate(session, &peer, &cause, dialstr, 60, NULL, NULL, NULL, NULL, NULL,
-		                         SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS && peer) {
-			switch_ivr_multi_threaded_bridge(session, peer, NULL, NULL, NULL);
-			switch_core_session_rwunlock(peer);
-		} else {
-			switch_channel_hangup(channel, SWITCH_CAUSE_NO_ROUTE_DESTINATION);
-		}
+		pass_through(session, dest_num);
 		return;
 	}
 
@@ -86,6 +96,18 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 				switch_channel_hangup(channel, SWITCH_CAUSE_NO_ROUTE_DESTINATION);
 			return;
 		}
+	}
+
+	/* SRVCC-eligibility policy gate (design spec 2026-08-02): a denylisted subscriber never
+	 * gets anchored, so a later STN-SR handover for them finds no anchor-table entry and
+	 * takes the existing "no active anchored call" 404 path above -- no separate handling
+	 * needed there. Opt-out default: mm_atcf_policy_eligible fails open to 1 (anchor) when
+	 * unconfigured, on a redis miss, or when redis is unreachable. */
+	if (!mm_atcf_policy_eligible(impu)) {
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE,
+		    "MM_ATCF_POLICY deny impu=%s reason=denylist\n", impu);
+		pass_through(session, dest_num);
+		return;
 	}
 
 	/* Normal call: originate the fixed network leg, anchor with real media
@@ -124,27 +146,51 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 
 SWITCH_STANDARD_API(atcf_api_function)
 {
-	if (zstr(cmd) || !strcasecmp(cmd, "status")) {
+	char *mydata, *argv[8] = { 0 };
+	int argc;
+
+	mydata = strdup(zstr(cmd) ? "status" : cmd);
+	argc = switch_separate_string(mydata, ' ', argv, (sizeof(argv) / sizeof(argv[0])));
+
+	if (!strcasecmp(argv[0], "status")) {
 		mm_atcf_settings_t st;
 		mm_atcf_config_get(&st);
 		stream->write_function(stream,
-		    "mod_atcf: up\nconfig: source=%s local-stn-sr=%s network-gateway=%s enabled=%s reverse-stn-sr=%s e-stn-sr=%s eatf=%s\n",
+		    "mod_atcf: up\nconfig: source=%s local-stn-sr=%s network-gateway=%s enabled=%s reverse-stn-sr=%s e-stn-sr=%s eatf=%s redis=%s\n",
 		    mm_atcf_config_source(), st.local_stn_sr, st.network_gateway, st.enabled ? "true" : "false",
-		    st.reverse_stn_sr, st.e_stn_sr, st.eatf ? "true" : "false");
+		    st.reverse_stn_sr, st.e_stn_sr, st.eatf ? "true" : "false",
+		    mm_atcf_redis_configured() ? "on" : "off");
 		stream->write_function(stream, "handovers: %u\nreverse_handovers: %u\nemerg_handovers: %u\nvsrvcc: %u\n",
 		    mm_atcf_anchor_handover_count(), mm_atcf_anchor_reverse_count(), mm_atcf_anchor_emerg_count(),
 		    mm_atcf_anchor_vsrvcc_count());
-	} else if (!strcasecmp(cmd, "anchors")) {
+	} else if (!strcasecmp(argv[0], "anchors")) {
 		mm_atcf_anchor_status(stream);
-	} else if (!strcasecmp(cmd, "reload")) {
+	} else if (!strcasecmp(argv[0], "reload")) {
 		char err[256];
 		if (mm_atcf_config_load(err, sizeof(err)) == SWITCH_STATUS_SUCCESS)
 			stream->write_function(stream, "+OK reloaded\n");
 		else
 			stream->write_function(stream, "-ERR %s\n", err);
+	} else if (!strcasecmp(argv[0], "policy") && argc >= 2) {
+		if (!strcasecmp(argv[1], "deny") && argc >= 3) {
+			if (mm_atcf_policy_deny(argv[2]) == SWITCH_STATUS_SUCCESS)
+				stream->write_function(stream, "+OK denied\n");
+			else
+				stream->write_function(stream, "-ERR deny failed (redis down?)\n");
+		} else if (!strcasecmp(argv[1], "allow") && argc >= 3) {
+			if (mm_atcf_policy_allow(argv[2]) == SWITCH_STATUS_SUCCESS)
+				stream->write_function(stream, "+OK allowed\n");
+			else
+				stream->write_function(stream, "-ERR allow failed (redis down?)\n");
+		} else if (!strcasecmp(argv[1], "list")) {
+			mm_atcf_policy_list(stream);
+		} else {
+			stream->write_function(stream, "-ERR usage: atcf policy deny <impu> | allow <impu> | list\n");
+		}
 	} else {
-		stream->write_function(stream, "-ERR usage: atcf status|anchors|reload\n");
+		stream->write_function(stream, "-ERR usage: atcf status|anchors|reload|policy\n");
 	}
+	switch_safe_free(mydata);
 	return SWITCH_STATUS_SUCCESS;
 }
 
@@ -160,6 +206,12 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_atcf_load)
 	if (mm_atcf_config_load(err, sizeof(err)) != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "atcf: config load failed: %s\n", err);
 		return SWITCH_STATUS_GENERR;
+	}
+
+	{
+		mm_atcf_settings_t st;
+		mm_atcf_config_get(&st);
+		mm_atcf_redis_init(pool, st.redis_host, st.redis_port);
 	}
 
 	mm_atcf_anchor_init(pool);
@@ -185,5 +237,6 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_atcf_shutdown)
 	switch_event_unbind_callback(mm_atcf_anchor_on_hold);
 	switch_event_unbind_callback(mm_atcf_anchor_on_progress);
 	mm_atcf_anchor_shutdown();
+	mm_atcf_redis_shutdown();
 	return SWITCH_STATUS_SUCCESS;
 }

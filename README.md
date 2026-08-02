@@ -35,6 +35,25 @@ interoperate with it live (see design spec §1, §8).
   active only when `eatf` is also `true`.
 - `eatf` — `true` deploys this instance as an EATF, enabling `e-stn-sr` dispatch (default: unset
   = `false`).
+- `redis-host` / `redis-port` — optional; presence of `redis-host` enables the per-subscriber
+  SRVCC-eligibility policy (below). Absent = feature fully inert, no Redis connection ever
+  opened, `mod_atcf` behaves exactly as when unset.
+
+## SRVCC-eligibility policy
+
+`mod_atcf` anchors every call unconditionally (opt-out default) unless a subscriber is
+explicitly denylisted via `atcf policy deny <impu>`. A denylisted subscriber's call passes
+straight through to `network-gateway` with no anchor and no `X-ATCF-Anchor` header — the
+same code path `enabled=false` uses. Fail-open: `redis-host` not configured, a Redis miss,
+or Redis being unreachable all resolve to "anchor" (today's behavior), never to a stuck
+subscriber. Design: `docs/superpowers/specs/2026-08-02-mod-atcf-srvcc-eligibility-policy-design.md`.
+
+Redis keys: `atcf:srvccdeny:<impu>` (own namespace, distinct from `mod_mmtel`'s `mmtel:*` —
+safe if both modules share one Redis instance). No TTL — a deny persists until explicitly
+allowed.
+
+A denylisted subscriber who was never anchored also can't be handed over: an STN-SR INVITE
+for them hits the existing "no active anchored call" 404 path, with no new code needed for it.
 
 ## Dialplan
 
@@ -48,9 +67,17 @@ comparing the Request-URI against `local-stn-sr`.
 - `atcf anchors` — currently anchored calls (impu, access leg uuid, network leg uuid).
 - `atcf reload` — re-parse `atcf.conf`; a broken config is rejected and the running config is
   kept.
+- `atcf policy deny <impu>` — denylist a subscriber (no more anchoring for them).
+- `atcf policy allow <impu>` — remove a subscriber from the denylist.
+- `atcf policy list` — show every currently denylisted subscriber.
 
 ## Known limitations (v1)
 
+- Per-subscriber SRVCC-eligibility policy is implemented (2026-08-02): a Redis deny-list,
+  opt-out default, fail-open on redis-down/unconfigured. No live Sh/Diameter interface —
+  provisioning is via the `atcf policy` admin API only. `redis-host`/`redis-port` are read
+  once at module load; changing them requires a restart, not just `atcf reload`. See
+  `docs/superpowers/specs/2026-08-02-mod-atcf-srvcc-eligibility-policy-design.md`.
 - Reverse / emergency (EATF) / video (vSRVCC) / alerting-phase access transfer are implemented
   (2026-08-02): `mod_atcf` now owns its own `e-stn-sr`/`eatf` gate, independent of `mod_mmtel`'s
   existing SCC-AS-side EATF mode. vSRVCC is observability-only (this project's own test sandbox
@@ -79,6 +106,6 @@ comparing the Request-URI against `local-stn-sr`.
 
 ```
 make && make install
-bash tests/run_integration.sh load config anchor handover handover_unknown handover_race disabled multi_slot multi_hold handover_multi retrieve_multi multi_cap reverse alerting vsrvcc emergency emergency_disabled
+bash tests/run_integration.sh load config anchor handover handover_unknown handover_race disabled multi_slot multi_hold handover_multi retrieve_multi multi_cap reverse alerting vsrvcc emergency emergency_disabled redis_status policy_admin policy_deny policy_allow policy_redis_down policy_handover_denied
 bash tests/run_valgrind.sh
 ```

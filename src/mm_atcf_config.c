@@ -18,6 +18,7 @@ static switch_status_t parse(mm_atcf_settings_t *out, char *err, size_t err_len)
 
 	memset(out, 0, sizeof(*out));
 	out->enabled = 1;
+	out->redis_port = 6379;
 
 	if (!(xml = switch_xml_open_cfg("atcf.conf", &cfg, NULL))) {
 		switch_snprintf(err, err_len, "atcf.conf not found");
@@ -39,6 +40,10 @@ static switch_status_t parse(mm_atcf_settings_t *out, char *err, size_t err_len)
 				switch_snprintf(out->e_stn_sr, sizeof(out->e_stn_sr), "%s", val);
 			else if (!strcasecmp(name, "eatf"))
 				out->eatf = switch_true(val);
+			else if (!strcasecmp(name, "redis-host"))
+				switch_snprintf(out->redis_host, sizeof(out->redis_host), "%s", val);
+			else if (!strcasecmp(name, "redis-port"))
+				out->redis_port = atoi(val);
 		}
 	}
 	switch_xml_free(xml);

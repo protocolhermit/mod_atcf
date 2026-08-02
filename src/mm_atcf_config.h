@@ -9,6 +9,8 @@ typedef struct mm_atcf_settings {
 	char reverse_stn_sr[128];   /* new: CS->PS trigger R-URI, e.g. "sip:+99ATCFRSR@atcf.test" */
 	char e_stn_sr[128];         /* new: emergency PS->CS trigger R-URI */
 	int  eatf;                  /* new: gates e_stn_sr dispatch */
+	char redis_host[64];        /* empty = SRVCC-eligibility policy not configured */
+	int  redis_port;
 } mm_atcf_settings_t;
 
 void mm_atcf_config_init(switch_memory_pool_t *pool);

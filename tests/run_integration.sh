@@ -13,6 +13,10 @@ start_fs() { fscli "fsctl shutdown now" >/dev/null 2>&1; rm -rf /tmp/atcf_fs/log
              sleep 2; }
 stop_fs()  { fscli "fsctl shutdown now" >/dev/null 2>&1; sleep 2; }
 
+REDIS_PORT=6391
+start_redis() { redis-cli -p $REDIS_PORT shutdown nosave 2>/dev/null; sleep 0.5; redis-server --port $REDIS_PORT --save '' --appendonly no >/tmp/atcf_fs/redis.log 2>&1 & REDIS_PID=$!; sleep 1; }
+stop_redis()  { redis-cli -p $REDIS_PORT shutdown nosave 2>/dev/null; sleep 0.5; }
+
 run_uac() { # caller callee pause_ms [scenario] [localport] [dport]
 	local scen="${4:-uac_call.xml}"
 	local lp="${5:-5161}"
@@ -400,6 +404,106 @@ scenario_emergency_disabled() {
 	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
 	kill "$uac_bg" 2>/dev/null; wait "$uac_bg" 2>/dev/null
 	stop_fs
+	mv "$F.bak" "$F"
+}
+
+scenario_redis_status() {
+	start_fs
+	expect_api "atcf status" "redis=off" "redis reported off with no redis-host configured"
+	stop_fs
+	local F="$DIR/fs_sandbox/conf/freeswitch.xml"
+	cp "$F" "$F.bak"
+	sed -i '/<param name="eatf"/a\        <param name="redis-host" value="127.0.0.1"/>\n        <param name="redis-port" value="'"$REDIS_PORT"'"/>' "$F"
+	start_fs
+	expect_api "atcf status" "redis=on" "redis reported on once redis-host is configured"
+	stop_fs
+	mv "$F.bak" "$F"
+}
+
+scenario_policy_admin() {
+	local F="$DIR/fs_sandbox/conf/freeswitch.xml"
+	cp "$F" "$F.bak"
+	sed -i '/<param name="eatf"/a\        <param name="redis-host" value="127.0.0.1"/>\n        <param name="redis-port" value="'"$REDIS_PORT"'"/>' "$F"
+	start_redis
+	start_fs
+	expect_api "atcf policy deny sip:+911140445060@atcf.test" "\+OK denied" "deny adds a subscriber to the denylist"
+	expect_api "atcf policy list" "policy impu=sip:\+911140445060@atcf\.test denied" "list shows the denied subscriber"
+	expect_api "atcf policy allow sip:+911140445060@atcf.test" "\+OK allowed" "allow removes a subscriber from the denylist"
+	expect_api "atcf policy list" "policy: 0 denied" "list is empty after allow"
+	stop_fs
+	stop_redis
+	mv "$F.bak" "$F"
+}
+
+scenario_policy_deny() {
+	local F="$DIR/fs_sandbox/conf/freeswitch.xml"
+	cp "$F" "$F.bak"
+	sed -i '/<param name="eatf"/a\        <param name="redis-host" value="127.0.0.1"/>\n        <param name="redis-port" value="'"$REDIS_PORT"'"/>' "$F"
+	start_redis
+	start_fs
+	fscli "atcf policy deny sip:+911140445061@atcf.test" >/dev/null
+	run_uac "+911140445061" "+911140445007" 2000
+	expect_log "MM_ATCF_POLICY deny impu=sip:\+911140445061@atcf\.test reason=denylist" \
+	           "denied subscriber's call hits the policy gate"
+	if grep -q "MM_ATCF_ANCHOR register impu=sip:+911140445061@atcf.test" "$LOG"; then
+		FAIL=$((FAIL+1)); echo "FAIL: denied subscriber must not be anchored";
+	else
+		PASS=$((PASS+1)); echo "PASS: denied subscriber is not anchored";
+	fi
+	expect_log "Originate Resulted in Success" "denied subscriber still completes a plain pass-through call"
+	stop_fs
+	stop_redis
+	mv "$F.bak" "$F"
+}
+
+scenario_policy_allow() {
+	local F="$DIR/fs_sandbox/conf/freeswitch.xml"
+	cp "$F" "$F.bak"
+	sed -i '/<param name="eatf"/a\        <param name="redis-host" value="127.0.0.1"/>\n        <param name="redis-port" value="'"$REDIS_PORT"'"/>' "$F"
+	start_redis
+	start_fs
+	fscli "atcf policy deny sip:+911140445062@atcf.test" >/dev/null
+	fscli "atcf policy allow sip:+911140445062@atcf.test" >/dev/null
+	run_uac "+911140445062" "+911140445007" 2000
+	expect_log "MM_ATCF_ANCHOR register impu=sip:\+911140445062@atcf\.test" \
+	           "allowed subscriber anchors normally again"
+	stop_fs
+	stop_redis
+	mv "$F.bak" "$F"
+}
+
+scenario_policy_redis_down() {
+	local F="$DIR/fs_sandbox/conf/freeswitch.xml"
+	cp "$F" "$F.bak"
+	sed -i '/<param name="eatf"/a\        <param name="redis-host" value="127.0.0.1"/>\n        <param name="redis-port" value="'"$REDIS_PORT"'"/>' "$F"
+	stop_redis   # ensure nothing is listening on REDIS_PORT -- redis-host is configured but unreachable
+	start_fs
+	run_uac "+911140445063" "+911140445007" 2000
+	expect_log "MM_ATCF_ANCHOR register impu=sip:\+911140445063@atcf\.test" \
+	           "redis unreachable: fail-open still anchors the call"
+	expect_api "atcf policy deny sip:+911140445063@atcf.test" "-ERR deny failed" \
+	           "admin deny call reports an error (not a silent no-op) when redis is unreachable"
+	stop_fs
+	mv "$F.bak" "$F"
+}
+
+scenario_policy_handover_denied() {
+	local F="$DIR/fs_sandbox/conf/freeswitch.xml"
+	cp "$F" "$F.bak"
+	sed -i '/<param name="eatf"/a\        <param name="redis-host" value="127.0.0.1"/>\n        <param name="redis-port" value="'"$REDIS_PORT"'"/>' "$F"
+	start_redis
+	start_fs
+	fscli "atcf policy deny sip:+911140445064@atcf.test" >/dev/null
+	( run_uac "+911140445064" "+911140445007" 8000 ) &
+	local uac_bg=$!
+	sleep 2
+	run_stnsr "+911140445064"
+	expect_log "MM_ATCF_HANDOVER reject reason=no-anchor impu=sip:\+911140445064@atcf\.test" \
+	           "denied subscriber's handover attempt gets the existing no-anchor rejection"
+	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
+	kill "$uac_bg" 2>/dev/null; wait "$uac_bg" 2>/dev/null
+	stop_fs
+	stop_redis
 	mv "$F.bak" "$F"
 }
 
