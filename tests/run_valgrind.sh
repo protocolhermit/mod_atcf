@@ -8,6 +8,15 @@ fscli() { $FS_CLI -H 127.0.0.1 -P 8022 -p ClueCon -x "$1" 2>/dev/null; }
 
 mkdir -p /tmp/atcf_fs/log /tmp/atcf_fs/db /tmp/atcf_fs/run
 
+REDIS_PORT=6391
+CONF="$DIR/fs_sandbox/conf/freeswitch.xml"
+cp "$CONF" "$CONF.bak"
+redis-cli -p $REDIS_PORT shutdown nosave 2>/dev/null; sleep 0.5
+redis-server --port $REDIS_PORT --save '' --appendonly no >/tmp/atcf_fs/redis.log 2>&1 &
+REDIS_PID=$!
+sleep 1
+sed -i '/<param name="eatf"/a\        <param name="redis-host" value="127.0.0.1"/>\n        <param name="redis-port" value="'"$REDIS_PORT"'"/>' "$CONF"
+
 valgrind --leak-check=full --log-file="$VLOG" \
   /usr/local/freeswitch/bin/freeswitch -nf -nonat \
   -conf "$DIR/fs_sandbox/conf" -log /tmp/atcf_fs/log -db /tmp/atcf_fs/db -run /tmp/atcf_fs/run &
@@ -125,9 +134,22 @@ sipp 127.0.0.1:5180 -sf "$DIR/sipp/uac_stnsr.xml" -inf /tmp/atcf_fs/uac_stnsr2.c
 	-m 1 -l 1 -timeout 60s -p 5164 >/dev/null 2>&1
 sleep 2
 
+# 4. SRVCC-eligibility policy: deny/allow cycle + one denied call under the leak gate.
+# Own connection lifecycle (mm_atcf_redis.c's pool) needs its own check, matching every
+# prior Redis-adding sub-project's gate extension in mod_mmtel.
+fscli "atcf policy deny sip:+911140445070@atcf.test" >/dev/null
+printf 'SEQUENTIAL\n+911140445070;+911140445007;2000\n' > /tmp/atcf_fs/uac_policy.csv
+sipp 127.0.0.1:5180 -sf "$DIR/sipp/uac_call.xml" -inf /tmp/atcf_fs/uac_policy.csv \
+	-m 1 -l 1 -timeout 60s -p 5172 >/dev/null 2>&1
+fscli "atcf policy allow sip:+911140445070@atcf.test" >/dev/null
+sleep 2
+
 fscli "unload mod_atcf"; sleep 2
 fscli "fsctl shutdown now"
 wait $FS
+
+mv "$CONF.bak" "$CONF" 2>/dev/null
+redis-cli -p $REDIS_PORT shutdown nosave 2>/dev/null
 
 OFFENDING=$(awk '
 /are (definitely|indirectly) lost/ { inrec = 1; rec = $0; next }
