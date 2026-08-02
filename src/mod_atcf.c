@@ -29,6 +29,25 @@ static void clean_identity(const char *raw, char *out, size_t len)
 	switch_snprintf(out, len, "%s", buf);
 }
 
+static void pass_through(switch_core_session_t *session, const char *dest_num)
+{
+	switch_channel_t *channel = switch_core_session_get_channel(session);
+	mm_atcf_settings_t st;
+	switch_call_cause_t cause;
+	switch_core_session_t *peer = NULL;
+	char dialstr[256];
+	mm_atcf_config_get(&st);
+	switch_snprintf(dialstr, sizeof(dialstr), "sofia/gateway/%s/%s",
+	    st.network_gateway, zstr(dest_num) ? "" : dest_num);
+	if (switch_ivr_originate(session, &peer, &cause, dialstr, 60, NULL, NULL, NULL, NULL, NULL,
+	                         SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS && peer) {
+		switch_ivr_multi_threaded_bridge(session, peer, NULL, NULL, NULL);
+		switch_core_session_rwunlock(peer);
+	} else {
+		switch_channel_hangup(channel, SWITCH_CAUSE_NO_ROUTE_DESTINATION);
+	}
+}
+
 SWITCH_STANDARD_APP(atcf_inbound_function)
 {
 	switch_channel_t *channel = switch_core_session_get_channel(session);
@@ -49,18 +68,7 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 	dest_num = switch_channel_get_variable(channel, "destination_number");
 
 	if (!st.enabled) {   /* pass-through: bridge to the network gateway, no anchor */
-		switch_call_cause_t cause;
-		switch_core_session_t *peer = NULL;
-		char dialstr[256];
-		switch_snprintf(dialstr, sizeof(dialstr), "sofia/gateway/%s/%s",
-		    st.network_gateway, zstr(dest_num) ? "" : dest_num);
-		if (switch_ivr_originate(session, &peer, &cause, dialstr, 60, NULL, NULL, NULL, NULL, NULL,
-		                         SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS && peer) {
-			switch_ivr_multi_threaded_bridge(session, peer, NULL, NULL, NULL);
-			switch_core_session_rwunlock(peer);
-		} else {
-			switch_channel_hangup(channel, SWITCH_CAUSE_NO_ROUTE_DESTINATION);
-		}
+		pass_through(session, dest_num);
 		return;
 	}
 
@@ -88,6 +96,18 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 				switch_channel_hangup(channel, SWITCH_CAUSE_NO_ROUTE_DESTINATION);
 			return;
 		}
+	}
+
+	/* SRVCC-eligibility policy gate (design spec 2026-08-02): a denylisted subscriber never
+	 * gets anchored, so a later STN-SR handover for them finds no anchor-table entry and
+	 * takes the existing "no active anchored call" 404 path above -- no separate handling
+	 * needed there. Opt-out default: mm_atcf_policy_eligible fails open to 1 (anchor) when
+	 * unconfigured, on a redis miss, or when redis is unreachable. */
+	if (!mm_atcf_policy_eligible(impu)) {
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE,
+		    "MM_ATCF_POLICY deny impu=%s reason=denylist\n", impu);
+		pass_through(session, dest_num);
+		return;
 	}
 
 	/* Normal call: originate the fixed network leg, anchor with real media
