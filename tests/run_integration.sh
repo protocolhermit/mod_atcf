@@ -36,8 +36,8 @@ scenario_load() {
 scenario_config() {
 	local F="$DIR/fs_sandbox/conf/freeswitch.xml"
 	start_fs
-	expect_api "atcf status" "config: source=xml local-stn-sr=sip:\+99ATCFSR@atcf.test network-gateway=net-gw enabled=true" \
-	           "settings parsed from xml"
+	expect_api "atcf status" "config: source=xml local-stn-sr=sip:\+99ATCFSR@atcf.test network-gateway=net-gw enabled=true reverse-stn-sr=sip:\+99ATCFRSR@atcf.test e-stn-sr=sip:\+99ATCFESR@atcf.test eatf=true" \
+	           "settings parsed from xml, including reverse/e-stn-sr/eatf"
 	expect_api "atcf reload" "\+OK reloaded" "reload with good config"
 	cp "$F" "$F.bak"
 	sed -i 's/local-stn-sr" value="[^"]*"/local-stn-sr" value=""/' "$F"
@@ -90,6 +90,8 @@ scenario_handover() {
 	expect_log "MM_ATCF_HANDOVER noop reason=already-handed-over impu=sip:\+911140445020@atcf.test" \
 	           "repeat handover for already-handed-over impu is idempotent"
 	expect_api "atcf status" "handovers: 1" "handover counter does not double-count the no-op"
+	expect_log "MM_ATCF_HANDOVER swap impu=sip:\+911140445020@atcf\.test.*dir=ps2cs" \
+	           "forward handover swap log line carries dir=ps2cs"
 	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
 	kill "$uac_bg" 2>/dev/null; wait "$uac_bg" 2>/dev/null
 	stop_fs

@@ -6,6 +6,9 @@ typedef struct mm_atcf_settings {
 	char local_stn_sr[128];     /* e.g. "sip:+99ATCFSR@atcf.test" */
 	char network_gateway[64];   /* sofia gateway name toward the fixed network leg */
 	int  enabled;                /* 0 = pass-through only, no anchoring */
+	char reverse_stn_sr[128];   /* new: CS->PS trigger R-URI, e.g. "sip:+99ATCFRSR@atcf.test" */
+	char e_stn_sr[128];         /* new: emergency PS->CS trigger R-URI */
+	int  eatf;                  /* new: gates e_stn_sr dispatch */
 } mm_atcf_settings_t;
 
 void mm_atcf_config_init(switch_memory_pool_t *pool);

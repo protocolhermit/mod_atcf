@@ -33,6 +33,12 @@ static switch_status_t parse(mm_atcf_settings_t *out, char *err, size_t err_len)
 				switch_snprintf(out->network_gateway, sizeof(out->network_gateway), "%s", val);
 			else if (!strcasecmp(name, "enabled"))
 				out->enabled = switch_true(val);
+			else if (!strcasecmp(name, "reverse-stn-sr"))
+				switch_snprintf(out->reverse_stn_sr, sizeof(out->reverse_stn_sr), "%s", val);
+			else if (!strcasecmp(name, "e-stn-sr"))
+				switch_snprintf(out->e_stn_sr, sizeof(out->e_stn_sr), "%s", val);
+			else if (!strcasecmp(name, "eatf"))
+				out->eatf = switch_true(val);
 		}
 	}
 	switch_xml_free(xml);

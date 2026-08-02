@@ -69,10 +69,23 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 	else
 		switch_snprintf(impu, sizeof(impu), "sip:%s@atcf.test", pai);
 
-	if (mm_atcf_stn_sr_match(st.local_stn_sr, zstr(dest_num) ? "" : dest_num)) {
-		if (mm_atcf_anchor_handover(session, impu) != SWITCH_STATUS_SUCCESS)
-			switch_channel_hangup(channel, SWITCH_CAUSE_NO_ROUTE_DESTINATION);
-		return;
+	{
+		mm_atcf_xfer_t xfer = { ATCF_XFER_PS_TO_CS, 0 };
+		int matched = 0;
+		if (mm_atcf_stn_sr_match(st.local_stn_sr, zstr(dest_num) ? "" : dest_num)) {
+			matched = 1;
+		} else if (mm_atcf_stn_sr_match(st.reverse_stn_sr, zstr(dest_num) ? "" : dest_num)) {
+			xfer.dir = ATCF_XFER_CS_TO_PS;
+			matched = 1;
+		} else if (st.eatf && mm_atcf_stn_sr_match(st.e_stn_sr, zstr(dest_num) ? "" : dest_num)) {
+			xfer.emergency = 1;
+			matched = 1;
+		}
+		if (matched) {
+			if (mm_atcf_anchor_handover(session, impu, &xfer) != SWITCH_STATUS_SUCCESS)
+				switch_channel_hangup(channel, SWITCH_CAUSE_NO_ROUTE_DESTINATION);
+			return;
+		}
 	}
 
 	/* Normal call: originate the fixed network leg, anchor with real media
@@ -108,9 +121,11 @@ SWITCH_STANDARD_API(atcf_api_function)
 		mm_atcf_settings_t st;
 		mm_atcf_config_get(&st);
 		stream->write_function(stream,
-		    "mod_atcf: up\nconfig: source=%s local-stn-sr=%s network-gateway=%s enabled=%s\n",
-		    mm_atcf_config_source(), st.local_stn_sr, st.network_gateway, st.enabled ? "true" : "false");
-		stream->write_function(stream, "handovers: %u\n", mm_atcf_anchor_handover_count());
+		    "mod_atcf: up\nconfig: source=%s local-stn-sr=%s network-gateway=%s enabled=%s reverse-stn-sr=%s e-stn-sr=%s eatf=%s\n",
+		    mm_atcf_config_source(), st.local_stn_sr, st.network_gateway, st.enabled ? "true" : "false",
+		    st.reverse_stn_sr, st.e_stn_sr, st.eatf ? "true" : "false");
+		stream->write_function(stream, "handovers: %u\nreverse_handovers: %u\nemerg_handovers: %u\n",
+		    mm_atcf_anchor_handover_count(), mm_atcf_anchor_reverse_count(), mm_atcf_anchor_emerg_count());
 	} else if (!strcasecmp(cmd, "anchors")) {
 		mm_atcf_anchor_status(stream);
 	} else if (!strcasecmp(cmd, "reload")) {

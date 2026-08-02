@@ -23,6 +23,16 @@ void mm_atcf_anchor_on_hold(switch_event_t *event);
 
 void mm_atcf_anchor_status(switch_stream_handle_t *stream);
 
+typedef enum { ATCF_XFER_PS_TO_CS, ATCF_XFER_CS_TO_PS } mm_atcf_xfer_dir_t;
+
+/* dir: which way this handover moves the served leg. emergency: 1 for an e-stn-sr-triggered
+ * (EATF) swap -- drives only a log marker and the emerg_handovers counter, since mod_atcf's
+ * anchoring is already unconditional for every call (no per-call classifier exists). */
+typedef struct {
+	mm_atcf_xfer_dir_t dir;
+	int emergency;
+} mm_atcf_xfer_t;
+
 /* SRVCC handover: re-bridge the anchored network leg(s) onto `session` (the just-arrived CS
  * leg), BYE the old access leg(s). With two occupied slots, the active slot's network leg is
  * re-bridged onto the CS leg and the held slot's network leg is left parked (no re-bridge --
@@ -30,7 +40,10 @@ void mm_atcf_anchor_status(switch_stream_handle_t *stream);
  * already handed over (idempotent no-op), or FALSE when there is no anchor for impu, the
  * anchor's access leg is already gone, or the uuid_bridge leg-swap itself failed (in which
  * case the still-good original access leg is left untouched). */
-switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const char *impu);
+switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const char *impu,
+                                         const mm_atcf_xfer_t *xfer);
 uint32_t mm_atcf_anchor_handover_count(void);
+uint32_t mm_atcf_anchor_reverse_count(void);
+uint32_t mm_atcf_anchor_emerg_count(void);
 
 #endif

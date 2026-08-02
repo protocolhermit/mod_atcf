@@ -69,6 +69,9 @@
         <param name="local-stn-sr" value="sip:+99ATCFSR@atcf.test"/>
         <param name="network-gateway" value="net-gw"/>
         <param name="enabled" value="true"/>
+        <param name="reverse-stn-sr" value="sip:+99ATCFRSR@atcf.test"/>
+        <param name="e-stn-sr" value="sip:+99ATCFESR@atcf.test"/>
+        <param name="eatf" value="true"/>
       </settings>
     </configuration>
   </section>

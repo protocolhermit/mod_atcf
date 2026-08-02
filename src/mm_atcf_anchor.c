@@ -21,6 +21,8 @@ static struct {
 } g;
 
 static volatile uint32_t g_handovers = 0;
+static volatile uint32_t g_reverse_handovers = 0;
+static volatile uint32_t g_emerg_handovers = 0;
 
 /* Pick the active and held slots. active = a used, held==0 slot (newest wins on a tie);
  * held = the other used slot. Either may be NULL. A lone occupied slot is always promoted
@@ -144,7 +146,8 @@ void mm_atcf_anchor_status(switch_stream_handle_t *stream)
 	stream->write_function(stream, "anchors: %d\n", n);
 }
 
-switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const char *impu)
+switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const char *impu,
+                                         const mm_atcf_xfer_t *xfer)
 {
 	const char *new_leg = switch_core_session_get_uuid(session);
 	mm_atcf_anchor_ent_t *e;
@@ -229,13 +232,18 @@ switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const ch
 	switch_mutex_unlock(g.mx);
 
 	g_handovers++;
+	if (xfer->dir == ATCF_XFER_CS_TO_PS) g_reverse_handovers++;
+	if (xfer->emergency) g_emerg_handovers++;
 	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE,
-	    "MM_ATCF_HANDOVER swap impu=%s network=%s new_access=%s sessions=%d\n",
-	    impu, act_network, new_leg, have_held ? 2 : 1);
+	    "MM_ATCF_HANDOVER swap impu=%s network=%s new_access=%s dir=%s%s sessions=%d\n",
+	    impu, act_network, new_leg, xfer->dir == ATCF_XFER_CS_TO_PS ? "cs2ps" : "ps2cs",
+	    xfer->emergency ? " eatf=1" : "", have_held ? 2 : 1);
 	return SWITCH_STATUS_SUCCESS;
 }
 
 uint32_t mm_atcf_anchor_handover_count(void) { return g_handovers; }
+uint32_t mm_atcf_anchor_reverse_count(void) { return g_reverse_handovers; }
+uint32_t mm_atcf_anchor_emerg_count(void) { return g_emerg_handovers; }
 
 void mm_atcf_anchor_on_hold(switch_event_t *event)
 {
