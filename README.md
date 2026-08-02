@@ -16,6 +16,9 @@ interoperate with it live (see design spec §1, §8).
     <param name="local-stn-sr" value="sip:+99ATCFSR@atcf.test"/>
     <param name="network-gateway" value="net-gw"/>
     <param name="enabled" value="true"/>
+    <param name="reverse-stn-sr" value="sip:+99ATCFRSR@atcf.test"/>
+    <param name="e-stn-sr" value="sip:+99ATCFESR@atcf.test"/>
+    <param name="eatf" value="true"/>
   </settings>
 </configuration>
 ```
@@ -26,6 +29,12 @@ interoperate with it live (see design spec §1, §8).
   re-negotiated across a handover).
 - `enabled` — `false` disables anchoring entirely; calls pass straight through to
   `network-gateway` with no anchor and no handover recognition.
+- `reverse-stn-sr` — optional; an inbound INVITE matching this R-URI is a CS->PS reverse SRVCC
+  handover (unset = reverse SRVCC disabled).
+- `e-stn-sr` — optional; an inbound INVITE matching this R-URI is an emergency (EATF) handover,
+  active only when `eatf` is also `true`.
+- `eatf` — `true` deploys this instance as an EATF, enabling `e-stn-sr` dispatch (default: unset
+  = `false`).
 
 ## Dialplan
 
@@ -42,8 +51,12 @@ comparing the Request-URI against `local-stn-sr`.
 
 ## Known limitations (v1)
 
-- Reverse / emergency / video / alerting-phase access transfer are not implemented (deferred,
-  see design spec §8).
+- Reverse / emergency (EATF) / video (vSRVCC) / alerting-phase access transfer are implemented
+  (2026-08-02): `mod_atcf` now owns its own `e-stn-sr`/`eatf` gate, independent of `mod_mmtel`'s
+  existing SCC-AS-side EATF mode. vSRVCC is observability-only (this project's own test sandbox
+  loads no video codec module, so the `vsrvcc` counter's real-traffic correctness should be
+  verified in a deployment with video codecs configured). See
+  `docs/superpowers/specs/2026-08-01-mod-atcf-srvcc-variants-design.md`.
 - Multi-session (active + held) anchoring is implemented (2026-07-29): one STN-SR transfers
   both an active and a held call, and the subscriber can swap between them post-handover on
   the shared CS leg. Still capped at two concurrent slots per IMPU — see
@@ -66,6 +79,6 @@ comparing the Request-URI against `local-stn-sr`.
 
 ```
 make && make install
-bash tests/run_integration.sh load config anchor handover handover_unknown handover_race disabled multi_slot multi_hold handover_multi retrieve_multi multi_cap
+bash tests/run_integration.sh load config anchor handover handover_unknown handover_race disabled multi_slot multi_hold handover_multi retrieve_multi multi_cap reverse alerting vsrvcc emergency emergency_disabled
 bash tests/run_valgrind.sh
 ```

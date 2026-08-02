@@ -357,6 +357,52 @@ scenario_vsrvcc() {
 	stop_fs
 }
 
+scenario_emergency() {
+	start_fs
+	( run_uac "+911140445043" "+911140445007" 8000 ) &
+	local uac_bg=$!
+	local i anchored=0
+	for i in $(seq 1 20); do
+		fscli "atcf anchors" | grep -q "911140445043" && { anchored=1; break; }
+		sleep 0.5
+	done
+	if [ "$anchored" -eq 1 ]; then PASS=$((PASS+1)); echo "PASS: anchored call registered before emergency handover";
+	else FAIL=$((FAIL+1)); echo "FAIL: anchor never registered (race)"; fi
+	run_stnsr "+911140445043" 5162 "uac_estnsr.xml"
+	expect_log "MM_ATCF_HANDOVER swap impu=sip:\+911140445043@atcf\.test.*dir=ps2cs eatf=1" \
+	           "emergency handover swap log line carries eatf=1"
+	expect_api "atcf status" "emerg_handovers: 1" "emergency handover counter increments"
+	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
+	kill "$uac_bg" 2>/dev/null; wait "$uac_bg" 2>/dev/null
+	stop_fs
+}
+
+scenario_emergency_disabled() {
+	local F="$DIR/fs_sandbox/conf/freeswitch.xml"
+	cp "$F" "$F.bak"
+	sed -i 's/eatf" value="true"/eatf" value="false"/' "$F"
+	start_fs
+	( run_uac "+911140445044" "+911140445007" 8000 ) &
+	local uac_bg=$!
+	local i anchored=0
+	for i in $(seq 1 20); do
+		fscli "atcf anchors" | grep -q "911140445044" && { anchored=1; break; }
+		sleep 0.5
+	done
+	if [ "$anchored" -eq 1 ]; then PASS=$((PASS+1)); echo "PASS: anchored call registered before disabled-eatf attempt";
+	else FAIL=$((FAIL+1)); echo "FAIL: anchor never registered (race)"; fi
+	run_stnsr "+911140445044" 5162 "uac_estnsr.xml"
+	if grep -q "MM_ATCF_HANDOVER swap impu=sip:\+911140445044@atcf\.test" "$LOG"; then
+		FAIL=$((FAIL+1)); echo "FAIL: e-stn-sr triggered a handover with eatf=false";
+	else
+		PASS=$((PASS+1)); echo "PASS: e-stn-sr falls through to normal routing when eatf=false";
+	fi
+	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
+	kill "$uac_bg" 2>/dev/null; wait "$uac_bg" 2>/dev/null
+	stop_fs
+	mv "$F.bak" "$F"
+}
+
 SCENARIOS="${*:-load}"
 for s in $SCENARIOS; do
 	fn="scenario_$s"

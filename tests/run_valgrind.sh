@@ -90,6 +90,35 @@ fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1
 kill "$MULTI1" "$MULTI2" 2>/dev/null; wait "$MULTI1" "$MULTI2" 2>/dev/null
 sleep 3
 
+# 2c. Reverse SRVCC
+printf 'SEQUENTIAL\n+911140445040;+911140445007;8000\n' > /tmp/atcf_fs/uac_reverse.csv
+sipp 127.0.0.1:5180 -sf "$DIR/sipp/uac_call.xml" -inf /tmp/atcf_fs/uac_reverse.csv \
+	-m 1 -l 1 -timeout 60s -p 5168 >/dev/null 2>&1 &
+REVERSE_UAC=$!
+for i in $(seq 1 20); do fscli "atcf anchors" | grep -q "911140445040" && break; sleep 0.5; done
+printf 'SEQUENTIAL\n+911140445040;;\n' > /tmp/atcf_fs/uac_reverse_stnsr.csv
+sipp 127.0.0.1:5180 -sf "$DIR/sipp/uac_reverse_stnsr.xml" -inf /tmp/atcf_fs/uac_reverse_stnsr.csv \
+	-m 1 -l 1 -timeout 60s -p 5169 >/dev/null 2>&1
+fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1
+kill "$REVERSE_UAC" 2>/dev/null; wait "$REVERSE_UAC" 2>/dev/null
+sleep 3
+
+# 2d. Alerting-phase (handover before answer)
+printf 'SEQUENTIAL\n+911140445041;+911140445050;8000\n' > /tmp/atcf_fs/uac_alerting.csv
+sipp 127.0.0.1:5180 -sf "$DIR/sipp/uac_call.xml" -inf /tmp/atcf_fs/uac_alerting.csv \
+	-m 1 -l 1 -timeout 60s -p 5170 >/dev/null 2>&1 &
+ALERTING_UAC=$!
+for i in $(seq 1 20); do
+	grep -q "MM_ATCF_ANCHOR register impu=sip:+911140445041@atcf.test.*provisional=1" /tmp/atcf_fs/log/freeswitch.log 2>/dev/null && break
+	sleep 0.5
+done
+printf 'SEQUENTIAL\n+911140445041;;\n' > /tmp/atcf_fs/uac_alerting_stnsr.csv
+sipp 127.0.0.1:5180 -sf "$DIR/sipp/uac_stnsr.xml" -inf /tmp/atcf_fs/uac_alerting_stnsr.csv \
+	-m 1 -l 1 -timeout 60s -p 5171 >/dev/null 2>&1
+fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1
+kill "$ALERTING_UAC" 2>/dev/null; wait "$ALERTING_UAC" 2>/dev/null
+sleep 3
+
 # 3. Rejected handover (unknown IMPU) — exercises the 404 path
 printf 'SEQUENTIAL\n+911140449999;;\n' > /tmp/atcf_fs/uac_stnsr2.csv
 sipp 127.0.0.1:5180 -sf "$DIR/sipp/uac_stnsr.xml" -inf /tmp/atcf_fs/uac_stnsr2.csv \
