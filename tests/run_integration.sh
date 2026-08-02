@@ -420,6 +420,21 @@ scenario_redis_status() {
 	mv "$F.bak" "$F"
 }
 
+scenario_policy_admin() {
+	local F="$DIR/fs_sandbox/conf/freeswitch.xml"
+	cp "$F" "$F.bak"
+	sed -i '/<param name="eatf"/a\        <param name="redis-host" value="127.0.0.1"/>\n        <param name="redis-port" value="'"$REDIS_PORT"'"/>' "$F"
+	start_redis
+	start_fs
+	expect_api "atcf policy deny sip:+911140445060@atcf.test" "\+OK denied" "deny adds a subscriber to the denylist"
+	expect_api "atcf policy list" "policy impu=sip:\+911140445060@atcf\.test denied" "list shows the denied subscriber"
+	expect_api "atcf policy allow sip:+911140445060@atcf.test" "\+OK allowed" "allow removes a subscriber from the denylist"
+	expect_api "atcf policy list" "policy: 0 denied" "list is empty after allow"
+	stop_fs
+	stop_redis
+	mv "$F.bak" "$F"
+}
+
 SCENARIOS="${*:-load}"
 for s in $SCENARIOS; do
 	fn="scenario_$s"

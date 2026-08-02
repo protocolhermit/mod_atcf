@@ -4,6 +4,7 @@
 #include "mm_atcf_anchor.h"
 #include "mm_atcf_util.h"
 #include "mm_atcf_redis.h"
+#include "mm_atcf_policy.h"
 
 SWITCH_MODULE_LOAD_FUNCTION(mod_atcf_load);
 SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_atcf_shutdown);
@@ -125,7 +126,13 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 
 SWITCH_STANDARD_API(atcf_api_function)
 {
-	if (zstr(cmd) || !strcasecmp(cmd, "status")) {
+	char *mydata, *argv[8] = { 0 };
+	int argc;
+
+	mydata = strdup(zstr(cmd) ? "status" : cmd);
+	argc = switch_separate_string(mydata, ' ', argv, (sizeof(argv) / sizeof(argv[0])));
+
+	if (!strcasecmp(argv[0], "status")) {
 		mm_atcf_settings_t st;
 		mm_atcf_config_get(&st);
 		stream->write_function(stream,
@@ -136,17 +143,34 @@ SWITCH_STANDARD_API(atcf_api_function)
 		stream->write_function(stream, "handovers: %u\nreverse_handovers: %u\nemerg_handovers: %u\nvsrvcc: %u\n",
 		    mm_atcf_anchor_handover_count(), mm_atcf_anchor_reverse_count(), mm_atcf_anchor_emerg_count(),
 		    mm_atcf_anchor_vsrvcc_count());
-	} else if (!strcasecmp(cmd, "anchors")) {
+	} else if (!strcasecmp(argv[0], "anchors")) {
 		mm_atcf_anchor_status(stream);
-	} else if (!strcasecmp(cmd, "reload")) {
+	} else if (!strcasecmp(argv[0], "reload")) {
 		char err[256];
 		if (mm_atcf_config_load(err, sizeof(err)) == SWITCH_STATUS_SUCCESS)
 			stream->write_function(stream, "+OK reloaded\n");
 		else
 			stream->write_function(stream, "-ERR %s\n", err);
+	} else if (!strcasecmp(argv[0], "policy") && argc >= 2) {
+		if (!strcasecmp(argv[1], "deny") && argc >= 3) {
+			if (mm_atcf_policy_deny(argv[2]) == SWITCH_STATUS_SUCCESS)
+				stream->write_function(stream, "+OK denied\n");
+			else
+				stream->write_function(stream, "-ERR deny failed (redis down?)\n");
+		} else if (!strcasecmp(argv[1], "allow") && argc >= 3) {
+			if (mm_atcf_policy_allow(argv[2]) == SWITCH_STATUS_SUCCESS)
+				stream->write_function(stream, "+OK allowed\n");
+			else
+				stream->write_function(stream, "-ERR allow failed (redis down?)\n");
+		} else if (!strcasecmp(argv[1], "list")) {
+			mm_atcf_policy_list(stream);
+		} else {
+			stream->write_function(stream, "-ERR usage: atcf policy deny <impu> | allow <impu> | list\n");
+		}
 	} else {
-		stream->write_function(stream, "-ERR usage: atcf status|anchors|reload\n");
+		stream->write_function(stream, "-ERR usage: atcf status|anchors|reload|policy\n");
 	}
+	switch_safe_free(mydata);
 	return SWITCH_STATUS_SUCCESS;
 }
 
