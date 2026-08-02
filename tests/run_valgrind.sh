@@ -26,6 +26,8 @@ for i in $(seq 1 60); do fscli "status" | grep -q UP && break; sleep 2; done
 if ! fscli "status" | grep -q UP; then
 	echo "FAIL: FreeSWITCH did not start under valgrind"
 	kill $FS 2>/dev/null
+	mv "$CONF.bak" "$CONF" 2>/dev/null
+	redis-cli -p $REDIS_PORT shutdown nosave 2>/dev/null
 	exit 1
 fi
 sleep 4
@@ -92,6 +94,8 @@ if ! grep -q "MM_ATCF_RETRIEVE" /tmp/atcf_fs/log/freeswitch.log 2>/dev/null; the
 	fscli "unload mod_atcf"; sleep 2
 	fscli "fsctl shutdown now"
 	wait $FS
+	mv "$CONF.bak" "$CONF" 2>/dev/null
+	redis-cli -p $REDIS_PORT shutdown nosave 2>/dev/null
 	exit 1
 fi
 wait "$STNSR_MULTI" 2>/dev/null
