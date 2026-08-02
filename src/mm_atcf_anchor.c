@@ -84,6 +84,12 @@ void mm_atcf_anchor_register(const char *impu, const char *access_uuid, const ch
 		    !strcmp(e->slot[i].network_uuid, switch_str_nil(network_uuid))) { s = &e->slot[i]; break; }
 	if (!s) for (i = 0; i < 2; i++) if (!e->slot[i].used) { s = &e->slot[i]; break; }
 	if (!s) {
+		/* Oldest-wins eviction is provisional-agnostic on purpose: a provisional slot only
+		 * exists while its own call is still ringing, before that call could ever be held,
+		 * so a provisional third registration can't happen with today's single-call
+		 * alerting-phase flow. If a future feature registers provisional slots alongside
+		 * an already-held call, revisit whether the provisional slot should be preferred
+		 * for eviction instead of strict age. */
 		s = (e->slot[0].created <= e->slot[1].created) ? &e->slot[0] : &e->slot[1];
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 		    "MM_ATCF_ANCHOR cap impu=%s dropping-oldest\n", impu);
