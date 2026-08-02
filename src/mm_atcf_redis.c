@@ -1,0 +1,173 @@
+#include "mm_atcf_redis.h"
+#include <hiredis/hiredis.h>
+#include <string.h>
+#include <stdlib.h>
+
+/* ponytail: fixed small pool -- mod_atcf issues one GET per inbound call, not a
+ * high-throughput profile fetch like mod_mmtel's mm_redis.c. Raise if a real deployment's
+ * concurrent-call volume ever saturates it. */
+#define MM_ATCF_REDIS_POOL 4
+#define MM_ATCF_REDIS_TIMEOUT_MS 100
+
+static struct {
+	char host[64];
+	int port;
+	int configured;
+	redisContext *conns[MM_ATCF_REDIS_POOL];
+	int in_use[MM_ATCF_REDIS_POOL];
+	switch_mutex_t *mx;
+} R;
+
+static redisContext *rconnect(void)
+{
+	struct timeval tv = { MM_ATCF_REDIS_TIMEOUT_MS / 1000, (MM_ATCF_REDIS_TIMEOUT_MS % 1000) * 1000 };
+	redisContext *c = redisConnectWithTimeout(R.host, R.port, tv);
+	if (!c || c->err) { if (c) redisFree(c); return NULL; }
+	redisSetTimeout(c, tv);
+	return c;
+}
+
+/* slot index or -1; on success *out holds a live connection */
+static int acquire(redisContext **out)
+{
+	int i;
+	switch_mutex_lock(R.mx);
+	for (i = 0; i < MM_ATCF_REDIS_POOL; i++) {
+		if (R.in_use[i]) continue;
+		R.in_use[i] = 1;
+		switch_mutex_unlock(R.mx);
+		if (!R.conns[i]) R.conns[i] = rconnect();
+		if (R.conns[i]) { *out = R.conns[i]; return i; }
+		switch_mutex_lock(R.mx);
+		R.in_use[i] = 0;
+	}
+	switch_mutex_unlock(R.mx);
+	return -1;
+}
+
+static void release(int slot, int broken)
+{
+	switch_mutex_lock(R.mx);
+	if (broken && R.conns[slot]) { redisFree(R.conns[slot]); R.conns[slot] = NULL; }
+	R.in_use[slot] = 0;
+	switch_mutex_unlock(R.mx);
+}
+
+void mm_atcf_redis_init(switch_memory_pool_t *pool, const char *host, int port)
+{
+	memset(&R, 0, sizeof(R));
+	switch_mutex_init(&R.mx, SWITCH_MUTEX_NESTED, pool);
+	if (zstr(host)) { R.configured = 0; return; }
+	switch_snprintf(R.host, sizeof(R.host), "%s", host);
+	R.port = port > 0 ? port : 6379;
+	R.configured = 1;
+	{
+		redisContext *c = NULL;
+		int slot = acquire(&c);
+		if (slot >= 0) {
+			redisReply *rep = redisCommand(c, "PING");
+			switch_log_printf(SWITCH_CHANNEL_LOG, rep ? SWITCH_LOG_NOTICE : SWITCH_LOG_WARNING,
+			    "atcf: redis %s (%s:%d)\n", rep ? "connected" : "DOWN", R.host, R.port);
+			if (rep) freeReplyObject(rep);
+			release(slot, rep == NULL);
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+			    "atcf: redis DOWN (%s:%d)\n", R.host, R.port);
+		}
+	}
+}
+
+void mm_atcf_redis_shutdown(void)
+{
+	int i;
+	for (i = 0; i < MM_ATCF_REDIS_POOL; i++)
+		if (R.conns[i]) { redisFree(R.conns[i]); R.conns[i] = NULL; }
+}
+
+int mm_atcf_redis_configured(void) { return R.configured; }
+
+static redisReply *mm_exec(const char *fmt, ...)
+{
+	redisContext *c = NULL;
+	int slot = acquire(&c);
+	redisReply *rep;
+	va_list ap;
+	if (slot < 0) return NULL;
+	va_start(ap, fmt);
+	rep = redisvCommand(c, fmt, ap);
+	va_end(ap);
+	release(slot, rep == NULL);
+	return rep;
+}
+
+switch_status_t mm_atcf_redis_get(const char *key, char **out_val)
+{
+	redisReply *rep;
+	switch_status_t st;
+	*out_val = NULL;
+	if (!R.configured) return SWITCH_STATUS_FALSE;
+	rep = mm_exec("GET %s", key);
+	if (!rep) return SWITCH_STATUS_FALSE;
+	if (rep->type == REDIS_REPLY_STRING) {
+		*out_val = malloc(rep->len + 1);
+		memcpy(*out_val, rep->str, rep->len);
+		(*out_val)[rep->len] = '\0';
+		st = SWITCH_STATUS_SUCCESS;
+	} else if (rep->type == REDIS_REPLY_NIL) {
+		st = SWITCH_STATUS_NOTFOUND;
+	} else {
+		st = SWITCH_STATUS_FALSE;
+	}
+	freeReplyObject(rep);
+	return st;
+}
+
+switch_status_t mm_atcf_redis_set(const char *key, const char *val)
+{
+	redisReply *rep;
+	if (!R.configured) return SWITCH_STATUS_FALSE;
+	rep = mm_exec("SET %s %b", key, val, strlen(val));
+	if (!rep) return SWITCH_STATUS_FALSE;
+	freeReplyObject(rep);
+	return SWITCH_STATUS_SUCCESS;
+}
+
+switch_status_t mm_atcf_redis_del(const char *key)
+{
+	redisReply *rep;
+	if (!R.configured) return SWITCH_STATUS_FALSE;
+	rep = mm_exec("DEL %s", key);
+	if (!rep) return SWITCH_STATUS_FALSE;
+	freeReplyObject(rep);
+	return SWITCH_STATUS_SUCCESS;
+}
+
+int mm_atcf_redis_scan(const char *pattern, char keys[][256], int max)
+{
+	redisContext *c = NULL;
+	int slot, n = 0;
+	long long cursor = 0;
+	if (!R.configured) return -1;
+	slot = acquire(&c);
+	if (slot < 0) return -1;
+	do {
+		redisReply *rep = redisCommand(c, "SCAN %lld MATCH %s COUNT 500", cursor, pattern);
+		size_t i;
+		if (!rep || rep->type != REDIS_REPLY_ARRAY || rep->elements != 2) {
+			if (rep) freeReplyObject(rep);
+			release(slot, 1);
+			return -1;
+		}
+		cursor = (rep->element[0]->type == REDIS_REPLY_STRING && rep->element[0]->str)
+			? strtoll(rep->element[0]->str, NULL, 10) : 0;
+		for (i = 0; i < rep->element[1]->elements && n < max; i++) {
+			redisReply *e = rep->element[1]->element[i];
+			if (e->type != REDIS_REPLY_STRING || !e->str) continue;
+			switch_copy_string(keys[n], e->str, 256);
+			n++;
+		}
+		freeReplyObject(rep);
+	} while (cursor != 0 && n < max);
+	release(slot, 0);
+	return n;
+}

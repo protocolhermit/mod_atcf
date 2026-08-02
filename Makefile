@@ -3,11 +3,12 @@ PKGCONF := PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) pkg-config
 FS_CFLAGS := $(shell $(PKGCONF) --cflags freeswitch)
 MODDIR := $(shell $(PKGCONF) --variable=modulesdir freeswitch)
 CFLAGS += -fPIC -g -O2 -Wall $(FS_CFLAGS)
+LDLIBS := -lhiredis -lpthread
 SRCS := $(wildcard src/*.c)
 HDRS := $(wildcard src/*.h)
 
 mod_atcf.so: $(SRCS) $(HDRS)
-	$(CC) -shared $(CFLAGS) -o $@ $(SRCS)
+	$(CC) -shared $(CFLAGS) -o $@ $(SRCS) $(LDLIBS)
 
 install: mod_atcf.so
 	cp mod_atcf.so $(MODDIR)/

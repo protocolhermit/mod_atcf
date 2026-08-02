@@ -13,6 +13,10 @@ start_fs() { fscli "fsctl shutdown now" >/dev/null 2>&1; rm -rf /tmp/atcf_fs/log
              sleep 2; }
 stop_fs()  { fscli "fsctl shutdown now" >/dev/null 2>&1; sleep 2; }
 
+REDIS_PORT=6391
+start_redis() { redis-cli -p $REDIS_PORT shutdown nosave 2>/dev/null; sleep 0.5; redis-server --port $REDIS_PORT --save '' --appendonly no >/tmp/atcf_fs/redis.log 2>&1 & REDIS_PID=$!; sleep 1; }
+stop_redis()  { redis-cli -p $REDIS_PORT shutdown nosave 2>/dev/null; sleep 0.5; }
+
 run_uac() { # caller callee pause_ms [scenario] [localport] [dport]
 	local scen="${4:-uac_call.xml}"
 	local lp="${5:-5161}"
@@ -399,6 +403,19 @@ scenario_emergency_disabled() {
 	fi
 	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
 	kill "$uac_bg" 2>/dev/null; wait "$uac_bg" 2>/dev/null
+	stop_fs
+	mv "$F.bak" "$F"
+}
+
+scenario_redis_status() {
+	start_fs
+	expect_api "atcf status" "redis=off" "redis reported off with no redis-host configured"
+	stop_fs
+	local F="$DIR/fs_sandbox/conf/freeswitch.xml"
+	cp "$F" "$F.bak"
+	sed -i '/<param name="eatf"/a\        <param name="redis-host" value="127.0.0.1"/>\n        <param name="redis-port" value="'"$REDIS_PORT"'"/>' "$F"
+	start_fs
+	expect_api "atcf status" "redis=on" "redis reported on once redis-host is configured"
 	stop_fs
 	mv "$F.bak" "$F"
 }

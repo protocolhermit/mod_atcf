@@ -3,6 +3,7 @@
 #include "mm_atcf_config.h"
 #include "mm_atcf_anchor.h"
 #include "mm_atcf_util.h"
+#include "mm_atcf_redis.h"
 
 SWITCH_MODULE_LOAD_FUNCTION(mod_atcf_load);
 SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_atcf_shutdown);
@@ -128,9 +129,10 @@ SWITCH_STANDARD_API(atcf_api_function)
 		mm_atcf_settings_t st;
 		mm_atcf_config_get(&st);
 		stream->write_function(stream,
-		    "mod_atcf: up\nconfig: source=%s local-stn-sr=%s network-gateway=%s enabled=%s reverse-stn-sr=%s e-stn-sr=%s eatf=%s\n",
+		    "mod_atcf: up\nconfig: source=%s local-stn-sr=%s network-gateway=%s enabled=%s reverse-stn-sr=%s e-stn-sr=%s eatf=%s redis=%s\n",
 		    mm_atcf_config_source(), st.local_stn_sr, st.network_gateway, st.enabled ? "true" : "false",
-		    st.reverse_stn_sr, st.e_stn_sr, st.eatf ? "true" : "false");
+		    st.reverse_stn_sr, st.e_stn_sr, st.eatf ? "true" : "false",
+		    zstr(st.redis_host) ? "off" : "on");
 		stream->write_function(stream, "handovers: %u\nreverse_handovers: %u\nemerg_handovers: %u\nvsrvcc: %u\n",
 		    mm_atcf_anchor_handover_count(), mm_atcf_anchor_reverse_count(), mm_atcf_anchor_emerg_count(),
 		    mm_atcf_anchor_vsrvcc_count());
@@ -162,6 +164,12 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_atcf_load)
 		return SWITCH_STATUS_GENERR;
 	}
 
+	{
+		mm_atcf_settings_t st;
+		mm_atcf_config_get(&st);
+		mm_atcf_redis_init(pool, st.redis_host, st.redis_port);
+	}
+
 	mm_atcf_anchor_init(pool);
 	switch_event_bind("mod_atcf", SWITCH_EVENT_CHANNEL_HANGUP_COMPLETE, NULL, mm_atcf_anchor_on_hangup, NULL);
 	switch_event_bind("mod_atcf", SWITCH_EVENT_CHANNEL_HOLD,   NULL, mm_atcf_anchor_on_hold, NULL);
@@ -185,5 +193,6 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_atcf_shutdown)
 	switch_event_unbind_callback(mm_atcf_anchor_on_hold);
 	switch_event_unbind_callback(mm_atcf_anchor_on_progress);
 	mm_atcf_anchor_shutdown();
+	mm_atcf_redis_shutdown();
 	return SWITCH_STATUS_SUCCESS;
 }
