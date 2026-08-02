@@ -55,6 +55,12 @@ comparing the Request-URI against `local-stn-sr`.
   interface — see `docs/superpowers/specs/2026-07-28-mod-atcf-mmtel-i1-integration-design.md`).
   ECT/TIR/TIP/PRBT/ringback anchoring on the `mod_mmtel` side is independent of ATCF and
   unaffected. STN-SR values remain static config on both sides — no dynamic negotiation.
+- vSRVCC observability (`vsrvcc` counter in `atcf status`, a `CF_VIDEO` check at handover time)
+  is implemented but untestable in this minimal sandbox: `tests/fs_sandbox/conf/freeswitch.xml`
+  loads no video codec module, so a video m-line is always rejected/zeroed in the answer SDP
+  (confirmed empirically: offered `m=video 6004 RTP/AVP 96` comes back `m=video 0 RTP/AVP 19`,
+  no `Video-Codec` field anywhere) and `CF_VIDEO` never gets set on the channel here regardless
+  of production code correctness.
 
 ## Test
 

@@ -24,6 +24,7 @@ static struct {
 static volatile uint32_t g_handovers = 0;
 static volatile uint32_t g_reverse_handovers = 0;
 static volatile uint32_t g_emerg_handovers = 0;
+static volatile uint32_t g_vsrvcc = 0;
 
 /* Pick the active and held slots. active = a used, held==0 slot (newest wins on a tie);
  * held = the other used slot. Either may be NULL. A lone occupied slot is always promoted
@@ -209,6 +210,15 @@ switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const ch
 	}
 	switch_safe_free(s1.data);
 
+	{
+		switch_core_session_t *net_sess = switch_core_session_locate(act_network);
+		if (net_sess) {
+			if (switch_channel_test_flag(switch_core_session_get_channel(net_sess), CF_VIDEO))
+				g_vsrvcc++;
+			switch_core_session_rwunlock(net_sess);
+		}
+	}
+
 	{ switch_stream_handle_t s2 = { 0 }; SWITCH_STANDARD_STREAM(s2);
 	  switch_api_execute("uuid_kill", act_access, NULL, &s2);
 	  switch_safe_free(s2.data); }
@@ -360,3 +370,5 @@ void mm_atcf_anchor_on_progress(switch_event_t *event)
 		}
 	}
 }
+
+uint32_t mm_atcf_anchor_vsrvcc_count(void) { return g_vsrvcc; }

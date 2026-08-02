@@ -50,5 +50,6 @@ switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const ch
 uint32_t mm_atcf_anchor_handover_count(void);
 uint32_t mm_atcf_anchor_reverse_count(void);
 uint32_t mm_atcf_anchor_emerg_count(void);
+uint32_t mm_atcf_anchor_vsrvcc_count(void);
 
 #endif

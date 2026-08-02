@@ -339,6 +339,24 @@ scenario_alerting() {
 	stop_fs
 }
 
+scenario_vsrvcc() {
+	start_fs
+	( run_uac "+911140445042" "+911140445007" 8000 uac_call_video.xml ) &
+	local uac_bg=$!
+	local i anchored=0
+	for i in $(seq 1 20); do
+		fscli "atcf anchors" | grep -q "911140445042" && { anchored=1; break; }
+		sleep 0.5
+	done
+	if [ "$anchored" -eq 1 ]; then PASS=$((PASS+1)); echo "PASS: anchored video call registered before handover";
+	else FAIL=$((FAIL+1)); echo "FAIL: anchor never registered (race)"; fi
+	run_stnsr "+911140445042"
+	expect_log "MM_ATCF_HANDOVER swap impu=sip:\+911140445042@atcf\.test" "vSRVCC handover swap executed"
+	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
+	kill "$uac_bg" 2>/dev/null; wait "$uac_bg" 2>/dev/null
+	stop_fs
+}
+
 SCENARIOS="${*:-load}"
 for s in $SCENARIOS; do
 	fn="scenario_$s"

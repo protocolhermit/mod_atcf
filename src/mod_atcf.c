@@ -131,8 +131,9 @@ SWITCH_STANDARD_API(atcf_api_function)
 		    "mod_atcf: up\nconfig: source=%s local-stn-sr=%s network-gateway=%s enabled=%s reverse-stn-sr=%s e-stn-sr=%s eatf=%s\n",
 		    mm_atcf_config_source(), st.local_stn_sr, st.network_gateway, st.enabled ? "true" : "false",
 		    st.reverse_stn_sr, st.e_stn_sr, st.eatf ? "true" : "false");
-		stream->write_function(stream, "handovers: %u\nreverse_handovers: %u\nemerg_handovers: %u\n",
-		    mm_atcf_anchor_handover_count(), mm_atcf_anchor_reverse_count(), mm_atcf_anchor_emerg_count());
+		stream->write_function(stream, "handovers: %u\nreverse_handovers: %u\nemerg_handovers: %u\nvsrvcc: %u\n",
+		    mm_atcf_anchor_handover_count(), mm_atcf_anchor_reverse_count(), mm_atcf_anchor_emerg_count(),
+		    mm_atcf_anchor_vsrvcc_count());
 	} else if (!strcasecmp(cmd, "anchors")) {
 		mm_atcf_anchor_status(stream);
 	} else if (!strcasecmp(cmd, "reload")) {
