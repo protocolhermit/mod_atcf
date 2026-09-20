@@ -4,17 +4,23 @@ FS_CFLAGS := $(shell $(PKGCONF) --cflags freeswitch)
 MODDIR := $(shell $(PKGCONF) --variable=modulesdir freeswitch)
 CFLAGS += -fPIC -g -O2 -Wall $(FS_CFLAGS)
 LDLIBS := -lhiredis -lpthread
+LIBTOOL := libtool --quiet --tag=CC
 SRCS := $(wildcard src/*.c)
 HDRS := $(wildcard src/*.h)
+OBJS := $(SRCS:.c=.lo)
 
-mod_atcf.so: $(SRCS) $(HDRS)
-	$(CC) -shared $(CFLAGS) -o $@ $(SRCS) $(LDLIBS)
+mod_atcf.la: $(OBJS)
+	$(LIBTOOL) --mode=link $(CC) $(CFLAGS) -o $@ $(OBJS) $(LDLIBS) -rpath $(MODDIR) -module -avoid-version -shared
 
-install: mod_atcf.so
-	cp mod_atcf.so $(MODDIR)/
+src/%.lo: src/%.c $(HDRS)
+	$(LIBTOOL) --mode=compile $(CC) $(CFLAGS) -c $< -o $@
+
+install: mod_atcf.la
+	$(LIBTOOL) --mode=install install -c mod_atcf.la $(MODDIR)/
 
 clean:
-	rm -f mod_atcf.so tests/unit/test_atcf_util
+	$(LIBTOOL) --mode=clean rm -f mod_atcf.la $(OBJS)
+	rm -f tests/unit/test_atcf_util
 
 test-unit: tests/unit/test_atcf_util
 	./tests/unit/test_atcf_util

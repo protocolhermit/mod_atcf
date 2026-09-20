@@ -74,10 +74,7 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 
 	/* served IMPU: build "sip:user@domain" from the already-cleaned PAI — a stable
 	 * correlation key. No number-analysis here; that stays mod_mmtel's job. */
-	if (strchr(pai, '@'))
-		switch_snprintf(impu, sizeof(impu), "%s%s", strncasecmp(pai, "sip:", 4) ? "sip:" : "", pai);
-	else
-		switch_snprintf(impu, sizeof(impu), "sip:%s@atcf.test", pai);
+	mm_atcf_wrap_identity_uri(pai, "atcf.test", impu, sizeof(impu));
 
 	{
 		mm_atcf_xfer_t xfer = { ATCF_XFER_PS_TO_CS, 0 };

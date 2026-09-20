@@ -1,4 +1,8 @@
 mod_atcf.so
+mod_atcf.la
+*.lo
+*.o
+.libs/
 tests/unit/test_atcf_util
 .superpowers/
 # sipp/FUSE transient artifacts
