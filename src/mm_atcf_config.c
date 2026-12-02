@@ -44,6 +44,8 @@ static switch_status_t parse(mm_atcf_settings_t *out, char *err, size_t err_len)
 				switch_snprintf(out->redis_host, sizeof(out->redis_host), "%s", val);
 			else if (!strcasecmp(name, "redis-port"))
 				out->redis_port = atoi(val);
+			else if (!strcasecmp(name, "handover-acl"))
+				switch_snprintf(out->handover_acl, sizeof(out->handover_acl), "%s", val);
 		}
 	}
 	switch_xml_free(xml);
@@ -54,6 +56,10 @@ static switch_status_t parse(mm_atcf_settings_t *out, char *err, size_t err_len)
 	}
 	if (zstr(out->network_gateway)) {
 		switch_snprintf(err, err_len, "network-gateway is required");
+		return SWITCH_STATUS_FALSE;
+	}
+	if (out->redis_port < 1 || out->redis_port > 65535) {
+		switch_snprintf(err, err_len, "redis-port out of range");
 		return SWITCH_STATUS_FALSE;
 	}
 	return SWITCH_STATUS_SUCCESS;

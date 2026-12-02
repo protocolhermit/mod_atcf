@@ -11,29 +11,63 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_atcf_shutdown);
 SWITCH_MODULE_DEFINITION(mod_atcf, mod_atcf_load, mod_atcf_shutdown, NULL);
 
 /* A raw "sip_P-Asserted-Identity" channel var carries the header verbatim, e.g.
- * "<sip:+911140445001@atcf.test>" — strip the enclosing "<...>" and any ";param"
- * suffix so downstream code (the impu correlation key, the origination dialstring's
- * {origination_caller_id_number=...} argument) gets a plain address, not a string
- * containing "<", ">", ":" in a shape that can corrupt dialstring parsing. Mirrors
- * mod_mmtel's mm_profile_canonicalize_impu (src/mm_profile.c), scoped down: no
- * lowercasing needed here since mm_atcf_stn_sr_match and hash-table lookups don't
- * require it. */
+ * "<sip:+91 11-4044-5001@atcf.test>" — strip the enclosing "<...>" and any ";param"
+ * suffix, then reduce the user-part to bare E.164 digits (mm_atcf_e164_normalize)
+ * before rebuilding a plain "sip:<e164>@atcf.test" address. The E.164 step matters
+ * for the impu correlation key (mm_atcf_wrap_identity_uri downstream): two captures
+ * of the same subscriber that differ only in punctuation or an "00" vs "+" prefix
+ * must still hash to the same anchor-table entry, or SRVCC correlation 404s on a
+ * live call (see mm_atcf_anchor.c). Non-numeric identities (e.g. "anonymous") pass
+ * through unchanged. Mirrors mod_mmtel's mm_profile_canonicalize_impu (src/mm_profile.c)
+ * for the <>; stripping; that function does not yet E.164-normalize. */
 static void clean_identity(const char *raw, char *out, size_t len)
 {
-	char buf[256];
+	char buf[256], user[128], norm[128];
 	char *p;
 	switch_snprintf(buf, sizeof(buf), "%s", zstr(raw) ? "anonymous" : raw);
 	if ((p = strchr(buf, '<'))) memmove(buf, p + 1, strlen(p + 1) + 1);
 	if ((p = strchr(buf, '>'))) *p = '\0';
 	if ((p = strchr(buf, ';'))) *p = '\0';
-	switch_snprintf(out, len, "%s", buf);
+	mm_atcf_uri_user(buf, user, sizeof(user));
+	mm_atcf_e164_normalize(user, norm, sizeof(norm));
+	/* Anything that could still break out of a dial string / variable block (',', '}', '=',
+	 * '/', whitespace ...) is collapsed to "anonymous" rather than propagated into originate. */
+	switch_snprintf(out, len, "%s", mm_atcf_dial_safe(norm) ? norm : "anonymous");
+}
+
+/* Operator/CLI input -> the same canonical impu the call path derives from a PAI, so
+ * "atcf policy deny +91 11 4044 5001" matches what mm_atcf_policy_eligible later looks up. */
+static void canon_impu(const char *raw, char *out, size_t len)
+{
+	char id[256];
+	clean_identity(raw, id, sizeof(id));
+	mm_atcf_wrap_identity_uri(id, "atcf.test", out, len);
+}
+
+/* Hang up with the originate's real cause (486 busy, 480 no answer ...) so the UE sees why;
+ * only fall back to NO_ROUTE_DESTINATION when originate gave none. */
+static void fail_call(switch_channel_t *channel, switch_call_cause_t cause)
+{
+	switch_channel_hangup(channel, (cause == SWITCH_CAUSE_NONE || cause == SWITCH_CAUSE_SUCCESS)
+	                               ? SWITCH_CAUSE_NO_ROUTE_DESTINATION : cause);
+}
+
+/* Handover requests (STN-SR family) must come from the trusted MSC/MSS. When "handover-acl"
+ * names a FreeSWITCH ACL list, the INVITE's source address must be in it. */
+static int handover_source_ok(switch_channel_t *channel, const mm_atcf_settings_t *st)
+{
+	const char *ip;
+	if (zstr(st->handover_acl)) return 1;
+	ip = switch_channel_get_variable(channel, "sip_network_ip");
+	if (zstr(ip)) ip = switch_channel_get_variable(channel, "sip_received_ip");
+	return !zstr(ip) && switch_check_network_list_ip(ip, st->handover_acl);
 }
 
 static void pass_through(switch_core_session_t *session, const char *dest_num)
 {
 	switch_channel_t *channel = switch_core_session_get_channel(session);
 	mm_atcf_settings_t st;
-	switch_call_cause_t cause;
+	switch_call_cause_t cause = SWITCH_CAUSE_NONE;
 	switch_core_session_t *peer = NULL;
 	char dialstr[256];
 	mm_atcf_config_get(&st);
@@ -44,7 +78,7 @@ static void pass_through(switch_core_session_t *session, const char *dest_num)
 		switch_ivr_multi_threaded_bridge(session, peer, NULL, NULL, NULL);
 		switch_core_session_rwunlock(peer);
 	} else {
-		switch_channel_hangup(channel, SWITCH_CAUSE_NO_ROUTE_DESTINATION);
+		fail_call(channel, cause);
 	}
 }
 
@@ -66,6 +100,12 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 	 * of the gateway's own configured proxy -- looping the network leg straight back
 	 * into this same access profile instead of reaching the network-gateway target. */
 	dest_num = switch_channel_get_variable(channel, "destination_number");
+	if (!mm_atcf_dial_safe(dest_num)) {   /* ',' / ':_:' / '/' would add or redirect endpoints */
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+		    "MM_ATCF_REJECT unsafe destination_number\n");
+		switch_channel_hangup(channel, SWITCH_CAUSE_INVALID_NUMBER_FORMAT);
+		return;
+	}
 
 	if (!st.enabled) {   /* pass-through: bridge to the network gateway, no anchor */
 		pass_through(session, dest_num);
@@ -87,6 +127,12 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 		} else if (st.eatf && mm_atcf_stn_sr_match(st.e_stn_sr, zstr(dest_num) ? "" : dest_num)) {
 			xfer.emergency = 1;
 			matched = 1;
+		}
+		if (matched && !handover_source_ok(channel, &st)) {
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+			    "MM_ATCF_HANDOVER reject reason=untrusted-source impu=%s\n", impu);
+			switch_channel_hangup(channel, SWITCH_CAUSE_CALL_REJECTED);
+			return;
 		}
 		if (matched) {
 			if (mm_atcf_anchor_handover(session, impu, &xfer) != SWITCH_STATUS_SUCCESS)
@@ -114,9 +160,9 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 	 * the SRVCC reason specifically (mod_mmtel narrows mm_anchor_needs() on this header,
 	 * not skip its whole anchor gate — ECT/TIR/PRBT/etc. are unaffected). */
 	{
-		switch_call_cause_t cause;
+		switch_call_cause_t cause = SWITCH_CAUSE_NONE;
 		switch_core_session_t *peer = NULL;
-		char dialstr[320];
+		char dialstr[768];
 		switch_snprintf(dialstr, sizeof(dialstr),
 		    "{proxy_media=false,origination_caller_id_number=%s,sip_h_X-ATCF-Anchor=true}sofia/gateway/%s/%s",
 		    pai, st.network_gateway, zstr(dest_num) ? "" : dest_num);
@@ -136,7 +182,7 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 			switch_core_session_rwunlock(peer);
 		} else {
 			switch_channel_set_variable(channel, "atcf_pending", NULL);
-			switch_channel_hangup(channel, SWITCH_CAUSE_NO_ROUTE_DESTINATION);
+			fail_call(channel, cause);
 		}
 	}
 }
@@ -147,16 +193,18 @@ SWITCH_STANDARD_API(atcf_api_function)
 	int argc;
 
 	mydata = strdup(zstr(cmd) ? "status" : cmd);
+	if (!mydata) { stream->write_function(stream, "-ERR out of memory\n"); return SWITCH_STATUS_SUCCESS; }
 	argc = switch_separate_string(mydata, ' ', argv, (sizeof(argv) / sizeof(argv[0])));
+	if (argc < 1 || zstr(argv[0])) argv[0] = "status";   /* whitespace-only command */
 
 	if (!strcasecmp(argv[0], "status")) {
 		mm_atcf_settings_t st;
 		mm_atcf_config_get(&st);
 		stream->write_function(stream,
-		    "mod_atcf: up\nconfig: source=%s local-stn-sr=%s network-gateway=%s enabled=%s reverse-stn-sr=%s e-stn-sr=%s eatf=%s redis=%s\n",
+		    "mod_atcf: up\nconfig: source=%s local-stn-sr=%s network-gateway=%s enabled=%s reverse-stn-sr=%s e-stn-sr=%s eatf=%s redis=%s handover-acl=%s\n",
 		    mm_atcf_config_source(), st.local_stn_sr, st.network_gateway, st.enabled ? "true" : "false",
 		    st.reverse_stn_sr, st.e_stn_sr, st.eatf ? "true" : "false",
-		    mm_atcf_redis_configured() ? "on" : "off");
+		    mm_atcf_redis_configured() ? "on" : "off", zstr(st.handover_acl) ? "(none)" : st.handover_acl);
 		stream->write_function(stream, "handovers: %u\nreverse_handovers: %u\nemerg_handovers: %u\nvsrvcc: %u\n",
 		    mm_atcf_anchor_handover_count(), mm_atcf_anchor_reverse_count(), mm_atcf_anchor_emerg_count(),
 		    mm_atcf_anchor_vsrvcc_count());
@@ -164,18 +212,26 @@ SWITCH_STANDARD_API(atcf_api_function)
 		mm_atcf_anchor_status(stream);
 	} else if (!strcasecmp(argv[0], "reload")) {
 		char err[256];
-		if (mm_atcf_config_load(err, sizeof(err)) == SWITCH_STATUS_SUCCESS)
+		if (mm_atcf_config_load(err, sizeof(err)) == SWITCH_STATUS_SUCCESS) {
+			mm_atcf_settings_t st;
+			mm_atcf_config_get(&st);
+			mm_atcf_redis_reconfigure(st.redis_host, st.redis_port);
 			stream->write_function(stream, "+OK reloaded\n");
+		}
 		else
 			stream->write_function(stream, "-ERR %s\n", err);
 	} else if (!strcasecmp(argv[0], "policy") && argc >= 2) {
 		if (!strcasecmp(argv[1], "deny") && argc >= 3) {
-			if (mm_atcf_policy_deny(argv[2]) == SWITCH_STATUS_SUCCESS)
+			char impu[256];
+			canon_impu(argv[2], impu, sizeof(impu));
+			if (mm_atcf_policy_deny(impu) == SWITCH_STATUS_SUCCESS)
 				stream->write_function(stream, "+OK denied\n");
 			else
 				stream->write_function(stream, "-ERR deny failed (redis down?)\n");
 		} else if (!strcasecmp(argv[1], "allow") && argc >= 3) {
-			if (mm_atcf_policy_allow(argv[2]) == SWITCH_STATUS_SUCCESS)
+			char impu[256];
+			canon_impu(argv[2], impu, sizeof(impu));
+			if (mm_atcf_policy_allow(impu) == SWITCH_STATUS_SUCCESS)
 				stream->write_function(stream, "+OK allowed\n");
 			else
 				stream->write_function(stream, "-ERR allow failed (redis down?)\n");
@@ -209,6 +265,9 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_atcf_load)
 		mm_atcf_settings_t st;
 		mm_atcf_config_get(&st);
 		mm_atcf_redis_init(pool, st.redis_host, st.redis_port);
+		if (zstr(st.handover_acl))
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+			    "atcf: handover-acl not set -- any source can trigger STN-SR call handover\n");
 	}
 
 	mm_atcf_anchor_init(pool);
@@ -222,7 +281,7 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_atcf_load)
 	               "Anchor the access leg and recognize SRVCC handover requests",
 	               atcf_inbound_function, "", SAF_NONE);
 	SWITCH_ADD_API(api_interface, "atcf", "ATCF/ATGW API", atcf_api_function,
-	               "status|anchors|reload");
+	               "status|anchors|reload|policy deny <impu>|allow <impu>|list");
 
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "atcf: module loaded\n");
 	return SWITCH_STATUS_SUCCESS;

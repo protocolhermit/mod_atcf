@@ -1,11 +1,13 @@
 #include "mm_atcf_anchor.h"
 #include <string.h>
+#include <stdlib.h>
 
 typedef struct {
 	char access_uuid[64];
 	char network_uuid[64];
 	int held;          /* 0 = active, 1 = held */
-	int handed_over;   /* 1 once this slot's access_uuid has been swapped onto a CS leg */
+	int handed_over;   /* 0 = never; else 1 + direction of the last handover applied (per-direction
+	                    * idempotence: a PS->CS then CS->PS sequence is two real handovers) */
 	int provisional;   /* 1 = registered pre-answer (alerting-phase), cleared at real answer */
 	int used;
 	time_t created;
@@ -13,6 +15,7 @@ typedef struct {
 
 typedef struct {
 	mm_atcf_anchor_slot_t slot[2];
+	int busy;          /* a handover for this impu is in flight (serializes duplicate STN-SRs) */
 } mm_atcf_anchor_ent_t;
 
 static struct {
@@ -25,6 +28,7 @@ static volatile uint32_t g_handovers = 0;
 static volatile uint32_t g_reverse_handovers = 0;
 static volatile uint32_t g_emerg_handovers = 0;
 static volatile uint32_t g_vsrvcc = 0;
+#define BUMP(c) __sync_fetch_and_add(&(c), 1)
 
 /* Pick the active and held slots. active = a used, held==0 slot (newest wins on a tie);
  * held = the other used slot. Either may be NULL. A lone occupied slot is always promoted
@@ -62,7 +66,17 @@ void mm_atcf_anchor_init(switch_memory_pool_t *pool)
 
 void mm_atcf_anchor_shutdown(void)
 {
-	if (g.tbl) { switch_core_hash_destroy(&g.tbl); g.tbl = NULL; }
+	switch_hash_index_t *hi;
+	if (!g.tbl) return;
+	switch_mutex_lock(g.mx);
+	for (hi = switch_core_hash_first(g.tbl); hi; hi = switch_core_hash_next(&hi)) {
+		const void *k; void *v;
+		switch_core_hash_this(hi, &k, NULL, &v);
+		free(v);
+	}
+	switch_core_hash_destroy(&g.tbl);
+	g.tbl = NULL;
+	switch_mutex_unlock(g.mx);
 }
 
 void mm_atcf_anchor_register(const char *impu, const char *access_uuid, const char *network_uuid,
@@ -74,15 +88,27 @@ void mm_atcf_anchor_register(const char *impu, const char *access_uuid, const ch
 	if (zstr(impu)) return;
 	switch_mutex_lock(g.mx);
 	if (!(e = switch_core_hash_find(g.tbl, impu))) {
-		e = switch_core_alloc(g.pool, sizeof(*e));
-		memset(e, 0, sizeof(*e));
+		/* heap, not the module pool: pool memory is never reclaimed, so one entry per
+		 * distinct impu would leak for the life of the process. Freed on last-slot eviction. */
+		if (!(e = calloc(1, sizeof(*e)))) { switch_mutex_unlock(g.mx); return; }
 		switch_core_hash_insert(g.tbl, impu, e);
 	}
 	for (i = 0; i < 2; i++)
 		if (e->slot[i].used &&
 		    !strcmp(e->slot[i].access_uuid, switch_str_nil(access_uuid)) &&
 		    !strcmp(e->slot[i].network_uuid, switch_str_nil(network_uuid))) { s = &e->slot[i]; break; }
-	if (!s) for (i = 0; i < 2; i++) if (!e->slot[i].used) { s = &e->slot[i]; break; }
+	if (s) {
+		/* Same {access,network} pair already registered: idempotent. A late provisional
+		 * (progress) event must not clobber state set by the real answer-time register or
+		 * by a hold; the answer-time register just clears the provisional flag. */
+		if (!provisional) s->provisional = 0;
+		idx = (int)(s - e->slot);
+		switch_mutex_unlock(g.mx);
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG,
+		    "MM_ATCF_ANCHOR register impu=%s slot%d already-present provisional=%d\n", impu, idx, provisional);
+		return;
+	}
+	for (i = 0; i < 2; i++) if (!e->slot[i].used) { s = &e->slot[i]; break; }
 	if (!s) {
 		/* Oldest-wins eviction is provisional-agnostic on purpose: a provisional slot only
 		 * exists while its own call is still ringing, before that call could ever be held,
@@ -127,7 +153,10 @@ void mm_atcf_anchor_on_hangup(switch_event_t *event)
 				remaining++;
 			}
 		}
-		if (!remaining) switch_core_hash_delete(g.tbl, impu);
+		if (!remaining) {
+			void *old = switch_core_hash_delete(g.tbl, impu);
+			free(old);
+		}
 	}
 	switch_mutex_unlock(g.mx);
 	if (evicted_slot >= 0)
@@ -156,15 +185,32 @@ void mm_atcf_anchor_status(switch_stream_handle_t *stream)
 	stream->write_function(stream, "anchors: %d\n", n);
 }
 
+static void clear_busy(const char *impu)
+{
+	mm_atcf_anchor_ent_t *e;
+	switch_mutex_lock(g.mx);
+	if ((e = switch_core_hash_find(g.tbl, impu))) e->busy = 0;   /* ent may be gone: fine */
+	switch_mutex_unlock(g.mx);
+}
+
+static void kill_leg(const char *uuid)
+{
+	switch_stream_handle_t s = { 0 };
+	SWITCH_STANDARD_STREAM(s);
+	switch_api_execute("uuid_kill", uuid, NULL, &s);
+	switch_safe_free(s.data);
+}
+
 switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const char *impu,
                                          const mm_atcf_xfer_t *xfer)
 {
 	const char *new_leg = switch_core_session_get_uuid(session);
+	int want = (int)xfer->dir + 1;
 	mm_atcf_anchor_ent_t *e;
 	mm_atcf_anchor_slot_t *act, *held_s;
 	char act_access[64] = "", act_network[64] = "";
 	char held_access[64] = "", held_network[64] = "";
-	int have_held = 0, already_handed_over = 0;
+	int have_held = 0, already_handed_over = 0, busy = 0;
 	switch_stream_handle_t s1 = { 0 };
 
 	switch_mutex_lock(g.mx);
@@ -173,7 +219,11 @@ switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const ch
 		if (act) {
 			switch_copy_string(act_access, act->access_uuid, sizeof(act_access));
 			switch_copy_string(act_network, act->network_uuid, sizeof(act_network));
-			already_handed_over = act->handed_over;
+			already_handed_over = (act->handed_over == want);
+			if (!already_handed_over) {
+				busy = e->busy;
+				e->busy = 1;   /* claimed under the same lock as the read: no duplicate bridge */
+			}
 		}
 		if (held_s) {
 			have_held = 1;
@@ -195,11 +245,18 @@ switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const ch
 		return SWITCH_STATUS_SUCCESS;
 	}
 
+	if (busy) {   /* another STN-SR for this impu is mid-handover; do not claim or clear its flag */
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+		    "MM_ATCF_HANDOVER reject reason=in-progress impu=%s\n", impu);
+		return SWITCH_STATUS_FALSE;
+	}
+
 	{
 		switch_core_session_t *chk = switch_core_session_locate(act_access);
 		if (!chk) {
 			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
 			    "MM_ATCF_HANDOVER reject reason=stale-anchor impu=%s\n", impu);
+			clear_busy(impu);
 			return SWITCH_STATUS_FALSE;   /* caller answers 480: old leg already gone */
 		}
 		switch_core_session_rwunlock(chk);
@@ -212,47 +269,56 @@ switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const ch
 		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
 		    "MM_ATCF_HANDOVER reject reason=bridge-failed impu=%s\n", impu);
 		switch_safe_free(s1.data);
+		clear_busy(impu);
 		return SWITCH_STATUS_FALSE;
 	}
 	switch_safe_free(s1.data);
 
-	{
-		switch_core_session_t *net_sess = switch_core_session_locate(act_network);
-		if (net_sess) {
-			if (switch_channel_test_flag(switch_core_session_get_channel(net_sess), CF_VIDEO))
-				g_vsrvcc++;
-			switch_core_session_rwunlock(net_sess);
-		}
-	}
-
-	{ switch_stream_handle_t s2 = { 0 }; SWITCH_STANDARD_STREAM(s2);
-	  switch_api_execute("uuid_kill", act_access, NULL, &s2);
-	  switch_safe_free(s2.data); }
-
-	if (have_held) {
-		/* No re-bridge: the CS leg only has room for the active call. Just BYE the held
-		 * slot's old PS access leg; its network leg is left parked -- same mechanism
-		 * mm_anchor.c's held-slot handling already relies on (mod_mmtel/src/mm_anchor.c:463). */
-		switch_stream_handle_t s3 = { 0 }; SWITCH_STANDARD_STREAM(s3);
-		switch_api_execute("uuid_kill", held_access, NULL, &s3);
-		switch_safe_free(s3.data);
-		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE,
-		    "MM_ATCF_HANDOVER held-anchor impu=%s network=%s parked=1\n", impu, held_network);
-	}
-
+	/* Commit BEFORE killing the old legs. The old legs' HANGUP_COMPLETE events are matched
+	 * by on_hangup against slot uuids; if the slots still named them, the hangup could evict
+	 * a slot (notably the held one, destroying its retrieve path) before this update ran. */
 	switch_mutex_lock(g.mx);
 	if ((e = switch_core_hash_find(g.tbl, impu))) {
 		int i;
 		for (i = 0; i < 2; i++) if (e->slot[i].used) {
 			switch_set_string(e->slot[i].access_uuid, new_leg);
-			e->slot[i].handed_over = 1;
+			e->slot[i].handed_over = want;
 		}
+		e->busy = 0;
 	}
 	switch_mutex_unlock(g.mx);
 
-	g_handovers++;
-	if (xfer->dir == ATCF_XFER_CS_TO_PS) g_reverse_handovers++;
-	if (xfer->emergency) g_emerg_handovers++;
+	/* Tag the CS leg so its own HANGUP_COMPLETE evicts the slots (it took the early-return
+	 * path in the app, so it never got these vars). */
+	{
+		switch_channel_t *nc = switch_core_session_get_channel(session);
+		switch_channel_set_variable(nc, "atcf_anchor", "true");
+		switch_channel_set_variable(nc, "atcf_served_impu", impu);
+	}
+
+	{
+		switch_core_session_t *net_sess = switch_core_session_locate(act_network);
+		if (net_sess) {
+			if (switch_channel_test_flag(switch_core_session_get_channel(net_sess), CF_VIDEO))
+				BUMP(g_vsrvcc);
+			switch_core_session_rwunlock(net_sess);
+		}
+	}
+
+	kill_leg(act_access);
+
+	if (have_held) {
+		/* No re-bridge: the CS leg only has room for the active call. Just BYE the held
+		 * slot's old PS access leg; its network leg is left parked -- same mechanism
+		 * mm_anchor.c's held-slot handling already relies on (mod_mmtel/src/mm_anchor.c:463). */
+		kill_leg(held_access);
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE,
+		    "MM_ATCF_HANDOVER held-anchor impu=%s network=%s parked=1\n", impu, held_network);
+	}
+
+	BUMP(g_handovers);
+	if (xfer->dir == ATCF_XFER_CS_TO_PS) BUMP(g_reverse_handovers);
+	if (xfer->emergency) BUMP(g_emerg_handovers);
 	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE,
 	    "MM_ATCF_HANDOVER swap impu=%s network=%s new_access=%s dir=%s%s sessions=%d\n",
 	    impu, act_network, new_leg, xfer->dir == ATCF_XFER_CS_TO_PS ? "cs2ps" : "ps2cs",
@@ -271,7 +337,6 @@ void mm_atcf_anchor_on_hold(switch_event_t *event)
 	switch_hash_index_t *hi;
 	char impu[256] = "", bring_network[64] = "", park_network[64] = "";
 	if (zstr(uuid)) return;
-
 	switch_mutex_lock(g.mx);
 	for (hi = switch_core_hash_first(g.tbl); hi; hi = switch_core_hash_next(&hi)) {
 		const void *k; void *v; mm_atcf_anchor_ent_t *e;
@@ -325,9 +390,11 @@ retrieve:
 		SWITCH_STANDARD_STREAM(s1);
 		switch_snprintf(a, sizeof(a), "%s %s", bring_network, uuid);
 		switch_api_execute("uuid_bridge", a, NULL, &s1);
+		switch_log_printf(SWITCH_CHANNEL_LOG,
+		    (s1.data && !strncasecmp((char *)s1.data, "+OK", 3)) ? SWITCH_LOG_NOTICE : SWITCH_LOG_WARNING,
+		    "MM_ATCF_RETRIEVE impu=%s bring=%s park=%s result=%s\n", impu, bring_network, park_network,
+		    s1.data ? (char *)s1.data : "(none)");
 		switch_safe_free(s1.data);
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
-		    "MM_ATCF_RETRIEVE impu=%s bring=%s park=%s\n", impu, bring_network, park_network);
 	}
 }
 

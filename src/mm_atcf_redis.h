@@ -6,6 +6,7 @@
  * with zero sockets touched. Single-endpoint only (no cluster/DR -- that's mod_mmtel SP12
  * scope, ha_note()/CLUSTER-SLOTS machinery not needed for a boolean deny-list). */
 void mm_atcf_redis_init(switch_memory_pool_t *pool, const char *host, int port);
+void mm_atcf_redis_reconfigure(const char *host, int port);   /* after "atcf reload" */
 void mm_atcf_redis_shutdown(void);
 int  mm_atcf_redis_configured(void);
 

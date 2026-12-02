@@ -1,6 +1,7 @@
 #include "mm_atcf_policy.h"
 #include "mm_atcf_redis.h"
 #include <string.h>
+#include <stdlib.h>
 
 /* mod_atcf's own key namespace, distinct from mod_mmtel's "mmtel:*" prefix -- safe even if
  * both modules happen to point at the same Redis instance. */
@@ -38,14 +39,17 @@ switch_status_t mm_atcf_policy_allow(const char *impu)
 
 void mm_atcf_policy_list(switch_stream_handle_t *stream)
 {
-	char keys[256][256];
+	enum { MAXK = 256 };
+	char (*keys)[256] = malloc(MAXK * 256);
 	int n, i;
+	if (!keys) { stream->write_function(stream, "-ERR out of memory\n"); return; }
 	size_t skip = strlen("atcf:srvccdeny:");
-	n = mm_atcf_redis_scan("atcf:srvccdeny:*", keys, 256);
-	if (n < 0) { stream->write_function(stream, "-ERR redis unavailable\n"); return; }
+	n = mm_atcf_redis_scan("atcf:srvccdeny:*", keys, MAXK);
+	if (n < 0) { free(keys); stream->write_function(stream, "-ERR redis unavailable\n"); return; }
 	for (i = 0; i < n; i++) {
 		const char *impu = keys[i] + (strlen(keys[i]) > skip ? skip : 0);
 		stream->write_function(stream, "policy impu=%s denied\n", impu);
 	}
-	stream->write_function(stream, "policy: %d denied\n", n);
+	free(keys);
+	stream->write_function(stream, "policy: %d denied%s\n", n, n >= MAXK ? " (list truncated)" : "");
 }

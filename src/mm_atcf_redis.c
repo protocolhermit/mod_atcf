@@ -8,6 +8,7 @@
  * concurrent-call volume ever saturates it. */
 #define MM_ATCF_REDIS_POOL 4
 #define MM_ATCF_REDIS_TIMEOUT_MS 100
+#define MM_ATCF_REDIS_BACKOFF_S 5   /* after a failed connect, don't retry for this long */
 
 static struct {
 	char host[64];
@@ -15,6 +16,8 @@ static struct {
 	int configured;
 	redisContext *conns[MM_ATCF_REDIS_POOL];
 	int in_use[MM_ATCF_REDIS_POOL];
+	int stale[MM_ATCF_REDIS_POOL];   /* host/port changed while in use: free on release */
+	switch_time_t down_until;        /* epoch seconds; connects suppressed until then */
 	switch_mutex_t *mx;
 } R;
 
@@ -33,13 +36,23 @@ static int acquire(redisContext **out)
 	int i;
 	switch_mutex_lock(R.mx);
 	for (i = 0; i < MM_ATCF_REDIS_POOL; i++) {
+		int need_connect;
 		if (R.in_use[i]) continue;
+		need_connect = !R.conns[i];
+		if (need_connect && switch_epoch_time_now(NULL) < R.down_until) continue;
 		R.in_use[i] = 1;
 		switch_mutex_unlock(R.mx);
-		if (!R.conns[i]) R.conns[i] = rconnect();
-		if (R.conns[i]) { *out = R.conns[i]; return i; }
-		switch_mutex_lock(R.mx);
-		R.in_use[i] = 0;
+		if (need_connect) {
+			R.conns[i] = rconnect();
+			if (!R.conns[i]) {
+				switch_mutex_lock(R.mx);
+				R.down_until = switch_epoch_time_now(NULL) + MM_ATCF_REDIS_BACKOFF_S;
+				R.in_use[i] = 0;
+				break;   /* mx held; the rest of the pool would fail the same way */
+			}
+		}
+		*out = R.conns[i];
+		return i;
 	}
 	switch_mutex_unlock(R.mx);
 	return -1;
@@ -48,56 +61,94 @@ static int acquire(redisContext **out)
 static void release(int slot, int broken)
 {
 	switch_mutex_lock(R.mx);
-	if (broken && R.conns[slot]) { redisFree(R.conns[slot]); R.conns[slot] = NULL; }
+	if ((broken || R.stale[slot]) && R.conns[slot]) { redisFree(R.conns[slot]); R.conns[slot] = NULL; }
+	R.stale[slot] = 0;
 	R.in_use[slot] = 0;
 	switch_mutex_unlock(R.mx);
+}
+
+static void ping_log(void)
+{
+	redisContext *c = NULL;
+	int slot = acquire(&c);
+	if (slot >= 0) {
+		redisReply *rep = redisCommand(c, "PING");
+		switch_log_printf(SWITCH_CHANNEL_LOG, rep ? SWITCH_LOG_NOTICE : SWITCH_LOG_WARNING,
+		    "atcf: redis %s (%s:%d)\n", rep ? "connected" : "DOWN", R.host, R.port);
+		if (rep) freeReplyObject(rep);
+		release(slot, rep == NULL);
+	} else {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+		    "atcf: redis DOWN (%s:%d)\n", R.host, R.port);
+	}
 }
 
 void mm_atcf_redis_init(switch_memory_pool_t *pool, const char *host, int port)
 {
 	memset(&R, 0, sizeof(R));
 	switch_mutex_init(&R.mx, SWITCH_MUTEX_NESTED, pool);
-	if (zstr(host)) { R.configured = 0; return; }
+	if (zstr(host)) return;
 	switch_snprintf(R.host, sizeof(R.host), "%s", host);
 	R.port = port > 0 ? port : 6379;
 	R.configured = 1;
-	{
-		redisContext *c = NULL;
-		int slot = acquire(&c);
-		if (slot >= 0) {
-			redisReply *rep = redisCommand(c, "PING");
-			switch_log_printf(SWITCH_CHANNEL_LOG, rep ? SWITCH_LOG_NOTICE : SWITCH_LOG_WARNING,
-			    "atcf: redis %s (%s:%d)\n", rep ? "connected" : "DOWN", R.host, R.port);
-			if (rep) freeReplyObject(rep);
-			release(slot, rep == NULL);
-		} else {
-			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
-			    "atcf: redis DOWN (%s:%d)\n", R.host, R.port);
-		}
+	ping_log();
+}
+
+/* Apply a (possibly changed) redis target after "atcf reload". Idle connections are
+ * dropped now; in-flight ones are marked stale and dropped when released. */
+void mm_atcf_redis_reconfigure(const char *host, int port)
+{
+	int i, same;
+	switch_mutex_lock(R.mx);
+	same = (zstr(host) ? !R.configured
+	                   : (R.configured && !strcmp(host, R.host) && (port > 0 ? port : 6379) == R.port));
+	if (same) { switch_mutex_unlock(R.mx); return; }
+	for (i = 0; i < MM_ATCF_REDIS_POOL; i++) {
+		if (R.in_use[i]) R.stale[i] = 1;
+		else if (R.conns[i]) { redisFree(R.conns[i]); R.conns[i] = NULL; }
 	}
+	R.down_until = 0;
+	if (zstr(host)) { R.configured = 0; R.host[0] = '\0'; switch_mutex_unlock(R.mx); return; }
+	switch_snprintf(R.host, sizeof(R.host), "%s", host);
+	R.port = port > 0 ? port : 6379;
+	R.configured = 1;
+	switch_mutex_unlock(R.mx);
+	ping_log();
 }
 
 void mm_atcf_redis_shutdown(void)
 {
 	int i;
-	for (i = 0; i < MM_ATCF_REDIS_POOL; i++)
-		if (R.conns[i]) { redisFree(R.conns[i]); R.conns[i] = NULL; }
+	switch_mutex_lock(R.mx);
+	R.configured = 0;
+	for (i = 0; i < MM_ATCF_REDIS_POOL; i++) {
+		if (R.in_use[i]) R.stale[i] = 1;   /* freed by its user's release() */
+		else if (R.conns[i]) { redisFree(R.conns[i]); R.conns[i] = NULL; }
+	}
+	switch_mutex_unlock(R.mx);
 }
 
 int mm_atcf_redis_configured(void) { return R.configured; }
 
+/* One retry: a pooled connection may have gone stale (redis restart, idle timeout); the
+ * failed attempt frees it, so the retry reconnects. A down server costs one backoff window,
+ * not one connect timeout per call. */
 static redisReply *mm_exec(const char *fmt, ...)
 {
-	redisContext *c = NULL;
-	int slot = acquire(&c);
-	redisReply *rep;
-	va_list ap;
-	if (slot < 0) return NULL;
-	va_start(ap, fmt);
-	rep = redisvCommand(c, fmt, ap);
-	va_end(ap);
-	release(slot, rep == NULL);
-	return rep;
+	int attempt;
+	for (attempt = 0; attempt < 2; attempt++) {
+		redisContext *c = NULL;
+		int slot = acquire(&c);
+		redisReply *rep;
+		va_list ap;
+		if (slot < 0) return NULL;
+		va_start(ap, fmt);
+		rep = redisvCommand(c, fmt, ap);
+		va_end(ap);
+		release(slot, rep == NULL);
+		if (rep) return rep;
+	}
+	return NULL;
 }
 
 switch_status_t mm_atcf_redis_get(const char *key, char **out_val)
@@ -125,21 +176,25 @@ switch_status_t mm_atcf_redis_get(const char *key, char **out_val)
 switch_status_t mm_atcf_redis_set(const char *key, const char *val)
 {
 	redisReply *rep;
+	switch_status_t st;
 	if (!R.configured) return SWITCH_STATUS_FALSE;
 	rep = mm_exec("SET %s %b", key, val, strlen(val));
 	if (!rep) return SWITCH_STATUS_FALSE;
+	st = (rep->type == REDIS_REPLY_ERROR) ? SWITCH_STATUS_FALSE : SWITCH_STATUS_SUCCESS;
 	freeReplyObject(rep);
-	return SWITCH_STATUS_SUCCESS;
+	return st;
 }
 
 switch_status_t mm_atcf_redis_del(const char *key)
 {
 	redisReply *rep;
+	switch_status_t st;
 	if (!R.configured) return SWITCH_STATUS_FALSE;
 	rep = mm_exec("DEL %s", key);
 	if (!rep) return SWITCH_STATUS_FALSE;
+	st = (rep->type == REDIS_REPLY_ERROR) ? SWITCH_STATUS_FALSE : SWITCH_STATUS_SUCCESS;
 	freeReplyObject(rep);
-	return SWITCH_STATUS_SUCCESS;
+	return st;
 }
 
 int mm_atcf_redis_scan(const char *pattern, char keys[][256], int max)

@@ -29,6 +29,10 @@ interoperate with it live (see design spec §1, §8).
   re-negotiated across a handover).
 - `enabled` — `false` disables anchoring entirely; calls pass straight through to
   `network-gateway` with no anchor and no handover recognition.
+- `handover-acl` — optional FreeSWITCH ACL list name (from `acl.conf`). When set, STN-SR / reverse /
+  E-STN-SR INVITEs are rejected unless their source IP is in the list. **Set this in production**:
+  without it any host that can reach the access profile can trigger a handover of a victim's call
+  by spoofing its PAI (a startup warning is logged when unset).
 - `reverse-stn-sr` — optional; an inbound INVITE matching this R-URI is a CS->PS reverse SRVCC
   handover (unset = reverse SRVCC disabled).
 - `e-stn-sr` — optional; an inbound INVITE matching this R-URI is an emergency (EATF) handover,

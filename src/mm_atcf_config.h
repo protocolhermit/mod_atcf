@@ -11,6 +11,8 @@ typedef struct mm_atcf_settings {
 	int  eatf;                  /* new: gates e_stn_sr dispatch */
 	char redis_host[64];        /* empty = SRVCC-eligibility policy not configured */
 	int  redis_port;
+	char handover_acl[64];      /* FreeSWITCH ACL list name; if set, STN-SR/reverse/E-STN-SR
+	                             * INVITEs must originate from an address in it. Empty = no check. */
 } mm_atcf_settings_t;
 
 void mm_atcf_config_init(switch_memory_pool_t *pool);
