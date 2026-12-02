@@ -110,6 +110,6 @@ comparing the Request-URI against `local-stn-sr`.
 
 ```
 make && make install
-bash tests/run_integration.sh load config anchor handover handover_unknown handover_race disabled multi_slot multi_hold handover_multi retrieve_multi multi_cap reverse alerting vsrvcc emergency emergency_disabled redis_status policy_admin policy_deny policy_allow policy_redis_down policy_handover_denied
+bash tests/run_integration.sh load config anchor handover handover_unknown handover_race disabled multi_slot multi_hold handover_multi retrieve_multi multi_cap reverse alerting vsrvcc emergency emergency_disabled redis_status policy_admin policy_deny policy_allow policy_redis_down policy_handover_denied acl_reject acl_accept unsafe_dest anonymous
 bash tests/run_valgrind.sh
 ```

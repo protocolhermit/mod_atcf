@@ -20,10 +20,14 @@ install: mod_atcf.la
 
 clean:
 	$(LIBTOOL) --mode=clean rm -f mod_atcf.la $(OBJS)
-	rm -f tests/unit/test_atcf_util
+	rm -f tests/unit/test_atcf_util tests/unit/test_atcf_slots
 
-test-unit: tests/unit/test_atcf_util
+test-unit: tests/unit/test_atcf_util tests/unit/test_atcf_slots
 	./tests/unit/test_atcf_util
+	./tests/unit/test_atcf_slots
+
+tests/unit/test_atcf_slots: tests/unit/test_atcf_slots.c src/mm_atcf_slots.h
+	$(CC) -g -O2 -Wall -o $@ tests/unit/test_atcf_slots.c
 
 tests/unit/test_atcf_util: tests/unit/test_atcf_util.c src/mm_atcf_util.c src/mm_atcf_util.h
 	$(CC) -g -O2 -Wall -o $@ tests/unit/test_atcf_util.c src/mm_atcf_util.c

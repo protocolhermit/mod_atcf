@@ -507,6 +507,63 @@ scenario_policy_handover_denied() {
 	mv "$F.bak" "$F"
 }
 
+# handover-acl: $1 = ACL list name, $2 = impu digits, $3 = expected log regex, $4 = label
+_acl_case() {
+	local F="$DIR/fs_sandbox/conf/freeswitch.xml"
+	cp "$F" "$F.bak"
+	sed -i '/<param name="eatf"/a\        <param name="handover-acl" value="'"$1"'"/>' "$F"
+	sed -i '0,/<\/section>/s##<configuration name="acl.conf"><network-lists><list name="trusted" default="deny"><node type="allow" cidr="127.0.0.1/32"/></list></network-lists></configuration>\n  </section>#' "$F"
+	start_fs
+	( run_uac "$2" "+911140445007" 8000 ) &
+	local uac_bg=$!
+	local i
+	for i in $(seq 1 20); do fscli "atcf anchors" | grep -q "$2" && break; sleep 0.5; done
+	run_stnsr "$2" 5162 "uac_stnsr.xml" 5s
+	expect_log "$3" "$4"
+	fscli "hupall NORMAL_CLEARING" >/dev/null 2>&1; sleep 1
+	kill "$uac_bg" 2>/dev/null; wait "$uac_bg" 2>/dev/null
+	stop_fs
+	mv "$F.bak" "$F"
+}
+
+scenario_acl_reject() {
+	_acl_case "nope" "+911140445070" \
+	  "MM_ATCF_HANDOVER reject reason=untrusted-source impu=sip:\+911140445070@atcf\.test" \
+	  "handover from a source outside handover-acl is rejected"
+}
+
+scenario_acl_accept() {
+	_acl_case "trusted" "+911140445071" \
+	  "MM_ATCF_HANDOVER swap impu=sip:\+911140445071@atcf\.test" \
+	  "handover from a source inside handover-acl proceeds"
+}
+
+scenario_unsafe_dest() {
+	start_fs
+	run_uac "+911140445072" "1000,sofia/gateway/net-gw/9" 2000
+	expect_log "MM_ATCF_REJECT unsafe destination_number" "comma-bearing destination_number rejected before originate"
+	if grep -q "MM_ATCF_ANCHOR register impu=sip:+911140445072" "$LOG"; then
+		FAIL=$((FAIL+1)); echo "FAIL: unsafe destination must not anchor";
+	else
+		PASS=$((PASS+1)); echo "PASS: unsafe destination not anchored";
+	fi
+	stop_fs
+}
+
+scenario_anonymous() {
+	start_fs
+	run_uac "anonymous" "+911140445007" 3000
+	expect_log "MM_ATCF_ANCHOR skip reason=anonymous-identity" "anonymous caller is passed through"
+	if grep -q "MM_ATCF_ANCHOR register impu=sip:anonymous" "$LOG"; then
+		FAIL=$((FAIL+1)); echo "FAIL: anonymous caller must not anchor";
+	else
+		PASS=$((PASS+1)); echo "PASS: anonymous caller not anchored";
+	fi
+	run_stnsr "anonymous" 5162 "uac_stnsr.xml" 3s
+	expect_log "MM_ATCF_HANDOVER reject reason=anonymous-identity" "anonymous STN-SR handover rejected"
+	stop_fs
+}
+
 SCENARIOS="${*:-load}"
 for s in $SCENARIOS; do
 	fn="scenario_$s"

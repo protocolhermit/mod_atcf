@@ -128,6 +128,14 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 			xfer.emergency = 1;
 			matched = 1;
 		}
+		if (matched && !strcmp(pai, "anonymous")) {
+			/* all anonymous/unsafe identities share one key: never let them address (or be
+			 * addressed by) an anchor */
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+			    "MM_ATCF_HANDOVER reject reason=anonymous-identity\n");
+			switch_channel_hangup(channel, SWITCH_CAUSE_CALL_REJECTED);
+			return;
+		}
 		if (matched && !handover_source_ok(channel, &st)) {
 			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
 			    "MM_ATCF_HANDOVER reject reason=untrusted-source impu=%s\n", impu);
@@ -139,6 +147,13 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 				switch_channel_hangup(channel, SWITCH_CAUSE_NO_ROUTE_DESTINATION);
 			return;
 		}
+	}
+
+	if (!strcmp(pai, "anonymous")) {   /* no usable identity to correlate a later STN-SR with */
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE,
+		    "MM_ATCF_ANCHOR skip reason=anonymous-identity\n");
+		pass_through(session, dest_num);
+		return;
 	}
 
 	/* SRVCC-eligibility policy gate (design spec 2026-08-02): a denylisted subscriber never

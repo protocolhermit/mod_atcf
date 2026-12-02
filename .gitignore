@@ -9,3 +9,4 @@ tests/unit/test_atcf_util
 *.fuse_hidden*
 *_errors.log
 (null)_*
+tests/unit/test_atcf_slots
