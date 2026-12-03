@@ -21,10 +21,11 @@ static struct {
 	switch_mutex_t *mx;
 } R;
 
-static redisContext *rconnect(void)
+/* host/port are snapshotted under R.mx by the caller: reconfigure rewrites them concurrently */
+static redisContext *rconnect(const char *host, int port)
 {
 	struct timeval tv = { MM_ATCF_REDIS_TIMEOUT_MS / 1000, (MM_ATCF_REDIS_TIMEOUT_MS % 1000) * 1000 };
-	redisContext *c = redisConnectWithTimeout(R.host, R.port, tv);
+	redisContext *c = redisConnectWithTimeout(host, port, tv);
 	if (!c || c->err) { if (c) redisFree(c); return NULL; }
 	redisSetTimeout(c, tv);
 	return c;
@@ -34,7 +35,11 @@ static redisContext *rconnect(void)
 static int acquire(redisContext **out)
 {
 	int i;
+	char host[sizeof(R.host)];
+	int port;
 	switch_mutex_lock(R.mx);
+	switch_copy_string(host, R.host, sizeof(host));
+	port = R.port;
 	for (i = 0; i < MM_ATCF_REDIS_POOL; i++) {
 		int need_connect;
 		if (R.in_use[i]) continue;
@@ -43,7 +48,7 @@ static int acquire(redisContext **out)
 		R.in_use[i] = 1;
 		switch_mutex_unlock(R.mx);
 		if (need_connect) {
-			R.conns[i] = rconnect();
+			R.conns[i] = rconnect(host, port);
 			if (!R.conns[i]) {
 				switch_mutex_lock(R.mx);
 				R.down_until = switch_epoch_time_now(NULL) + MM_ATCF_REDIS_BACKOFF_S;
@@ -128,7 +133,14 @@ void mm_atcf_redis_shutdown(void)
 	switch_mutex_unlock(R.mx);
 }
 
-int mm_atcf_redis_configured(void) { return R.configured; }
+int mm_atcf_redis_configured(void)
+{
+	int c;
+	switch_mutex_lock(R.mx);
+	c = R.configured;
+	switch_mutex_unlock(R.mx);
+	return c;
+}
 
 /* One retry: a pooled connection may have gone stale (redis restart, idle timeout); the
  * failed attempt frees it, so the retry reconnects. A down server costs one backoff window,
@@ -156,11 +168,11 @@ switch_status_t mm_atcf_redis_get(const char *key, char **out_val)
 	redisReply *rep;
 	switch_status_t st;
 	*out_val = NULL;
-	if (!R.configured) return SWITCH_STATUS_FALSE;
+	if (!mm_atcf_redis_configured()) return SWITCH_STATUS_FALSE;
 	rep = mm_exec("GET %s", key);
 	if (!rep) return SWITCH_STATUS_FALSE;
 	if (rep->type == REDIS_REPLY_STRING) {
-		*out_val = malloc(rep->len + 1);
+		if (!(*out_val = malloc(rep->len + 1))) { freeReplyObject(rep); return SWITCH_STATUS_FALSE; }
 		memcpy(*out_val, rep->str, rep->len);
 		(*out_val)[rep->len] = '\0';
 		st = SWITCH_STATUS_SUCCESS;
@@ -177,7 +189,7 @@ switch_status_t mm_atcf_redis_set(const char *key, const char *val)
 {
 	redisReply *rep;
 	switch_status_t st;
-	if (!R.configured) return SWITCH_STATUS_FALSE;
+	if (!mm_atcf_redis_configured()) return SWITCH_STATUS_FALSE;
 	rep = mm_exec("SET %s %b", key, val, strlen(val));
 	if (!rep) return SWITCH_STATUS_FALSE;
 	st = (rep->type == REDIS_REPLY_ERROR) ? SWITCH_STATUS_FALSE : SWITCH_STATUS_SUCCESS;
@@ -189,7 +201,7 @@ switch_status_t mm_atcf_redis_del(const char *key)
 {
 	redisReply *rep;
 	switch_status_t st;
-	if (!R.configured) return SWITCH_STATUS_FALSE;
+	if (!mm_atcf_redis_configured()) return SWITCH_STATUS_FALSE;
 	rep = mm_exec("DEL %s", key);
 	if (!rep) return SWITCH_STATUS_FALSE;
 	st = (rep->type == REDIS_REPLY_ERROR) ? SWITCH_STATUS_FALSE : SWITCH_STATUS_SUCCESS;
@@ -202,7 +214,7 @@ int mm_atcf_redis_scan(const char *pattern, char keys[][256], int max)
 	redisContext *c = NULL;
 	int slot, n = 0;
 	long long cursor = 0;
-	if (!R.configured) return -1;
+	if (!mm_atcf_redis_configured()) return -1;
 	slot = acquire(&c);
 	if (slot < 0) return -1;
 	do {

@@ -58,6 +58,7 @@
         <param name="local-stn-sr" value="sip:+99ATCFSR@atcf.test"/>
         <param name="network-gateway" value="net-gw"/>
         <param name="enabled" value="true"/>
+        <param name="handover-acl" value="any"/>
       </settings>
     </configuration>
   </section>

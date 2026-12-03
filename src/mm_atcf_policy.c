@@ -46,10 +46,15 @@ void mm_atcf_policy_list(switch_stream_handle_t *stream)
 	size_t skip = strlen("atcf:srvccdeny:");
 	n = mm_atcf_redis_scan("atcf:srvccdeny:*", keys, MAXK);
 	if (n < 0) { free(keys); stream->write_function(stream, "-ERR redis unavailable\n"); return; }
+	int shown = 0;
 	for (i = 0; i < n; i++) {
+		int j, dup = 0;
 		const char *impu = keys[i] + (strlen(keys[i]) > skip ? skip : 0);
+		for (j = 0; j < i && !dup; j++) dup = !strcmp(keys[i], keys[j]);   /* SCAN may repeat keys */
+		if (dup) continue;
 		stream->write_function(stream, "policy impu=%s denied\n", impu);
+		shown++;
 	}
 	free(keys);
-	stream->write_function(stream, "policy: %d denied%s\n", n, n >= MAXK ? " (list truncated)" : "");
+	stream->write_function(stream, "policy: %d denied%s\n", shown, n >= MAXK ? " (list truncated)" : "");
 }

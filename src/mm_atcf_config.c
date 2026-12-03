@@ -1,4 +1,5 @@
 #include "mm_atcf_config.h"
+#include "mm_atcf_util.h"
 #include <string.h>
 
 static struct {
@@ -57,6 +58,20 @@ static switch_status_t parse(mm_atcf_settings_t *out, char *err, size_t err_len)
 	if (zstr(out->network_gateway)) {
 		switch_snprintf(err, err_len, "network-gateway is required");
 		return SWITCH_STATUS_FALSE;
+	}
+	{   /* gateway is spliced into dial strings; STN-SR users are matched against destination_number */
+		const char *sr[] = { out->local_stn_sr, out->reverse_stn_sr, out->e_stn_sr };
+		int i, ok = mm_atcf_dial_safe(out->network_gateway);
+		for (i = 0; i < 3 && ok; i++) {
+			char u[128], *semi;
+			mm_atcf_uri_user(sr[i], u, sizeof(u));
+			if ((semi = strchr(u, ';'))) *semi = '\0';
+			ok = mm_atcf_dial_safe(u);
+		}
+		if (!ok) {
+			switch_snprintf(err, err_len, "unsafe characters in gateway/stn-sr config value");
+			return SWITCH_STATUS_FALSE;
+		}
 	}
 	if (out->redis_port < 1 || out->redis_port > 65535) {
 		switch_snprintf(err, err_len, "redis-port out of range");

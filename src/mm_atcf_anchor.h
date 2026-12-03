@@ -41,8 +41,8 @@ typedef struct {
 /* SRVCC handover: re-bridge the anchored network leg(s) onto `session` (the just-arrived CS
  * leg), BYE the old access leg(s). With two occupied slots, the active slot's network leg is
  * re-bridged onto the CS leg and the held slot's network leg is left parked (no re-bridge --
- * the CS leg carries only the active call). Returns SUCCESS when swapped, when the impu was
- * already handed over (idempotent no-op), or FALSE when there is no anchor for impu, the
+ * the CS leg carries only the active call). Returns SUCCESS when swapped, BREAK when the impu was
+ * already handed over (duplicate: caller hangs up its leg), or FALSE when there is no anchor for impu, the
  * anchor's access leg is already gone, or the uuid_bridge leg-swap itself failed (in which
  * case the still-good original access leg is left untouched). */
 switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const char *impu,

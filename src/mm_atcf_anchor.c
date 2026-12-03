@@ -45,6 +45,7 @@ void mm_atcf_anchor_register(const char *impu, const char *access_uuid, const ch
 	int i, idx;
 	if (zstr(impu)) return;
 	switch_mutex_lock(g.mx);
+	if (!g.tbl) { switch_mutex_unlock(g.mx); return; }   /* unloaded while a call was in flight */
 	if (!(e = switch_core_hash_find(g.tbl, impu))) {
 		/* heap, not the module pool: pool memory is never reclaimed, so one entry per
 		 * distinct impu would leak for the life of the process. Freed on last-slot eviction. */
@@ -100,7 +101,10 @@ void mm_atcf_anchor_on_hangup(switch_event_t *event)
 	int i, remaining = 0, evicted_slot = -1;
 	if (!switch_true(switch_event_get_header(event, "variable_atcf_anchor")) || zstr(impu)) return;
 	switch_mutex_lock(g.mx);
-	if ((e = switch_core_hash_find(g.tbl, impu))) {
+	/* Slots are evicted only via the access leg's HANGUP (atcf_anchor is set on access legs
+	 * only). A parked held network leg left by a handover therefore keeps its slot until the
+	 * shared CS leg hangs up; bounded by the 2-slot cap, not a leak. */
+	if (g.tbl && (e = switch_core_hash_find(g.tbl, impu))) {
 		for (i = 0; i < 2; i++) {
 			mm_atcf_anchor_slot_t *s = &e->slot[i];
 			if (!s->used) continue;
@@ -127,7 +131,7 @@ void mm_atcf_anchor_status(switch_stream_handle_t *stream)
 	switch_hash_index_t *hi;
 	int n = 0;
 	switch_mutex_lock(g.mx);
-	for (hi = switch_core_hash_first(g.tbl); hi; hi = switch_core_hash_next(&hi)) {
+	for (hi = g.tbl ? switch_core_hash_first(g.tbl) : NULL; hi; hi = switch_core_hash_next(&hi)) {
 		const void *k; void *v; mm_atcf_anchor_ent_t *e; int i;
 		switch_core_hash_this(hi, &k, NULL, &v);
 		e = (mm_atcf_anchor_ent_t *)v;
@@ -147,7 +151,7 @@ static void clear_busy(const char *impu)
 {
 	mm_atcf_anchor_ent_t *e;
 	switch_mutex_lock(g.mx);
-	if ((e = switch_core_hash_find(g.tbl, impu))) e->busy = 0;   /* ent may be gone: fine */
+	if (g.tbl && (e = switch_core_hash_find(g.tbl, impu))) e->busy = 0;   /* ent may be gone: fine */
 	switch_mutex_unlock(g.mx);
 }
 
@@ -172,7 +176,7 @@ switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const ch
 	switch_stream_handle_t s1 = { 0 };
 
 	switch_mutex_lock(g.mx);
-	if ((e = switch_core_hash_find(g.tbl, impu))) {
+	if (g.tbl && (e = switch_core_hash_find(g.tbl, impu))) {
 		pick_active_held(e, &act, &held_s);
 		if (act) {
 			switch_copy_string(act_access, act->access_uuid, sizeof(act_access));
@@ -200,7 +204,7 @@ switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const ch
 	if (already_handed_over) {
 		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE,
 		    "MM_ATCF_HANDOVER noop reason=already-handed-over impu=%s\n", impu);
-		return SWITCH_STATUS_SUCCESS;
+		return SWITCH_STATUS_BREAK;   /* duplicate: caller must clear this unbridged leg */
 	}
 
 	if (busy) {   /* another STN-SR for this impu is mid-handover; do not claim or clear its flag */
@@ -236,7 +240,7 @@ switch_status_t mm_atcf_anchor_handover(switch_core_session_t *session, const ch
 	 * by on_hangup against slot uuids; if the slots still named them, the hangup could evict
 	 * a slot (notably the held one, destroying its retrieve path) before this update ran. */
 	switch_mutex_lock(g.mx);
-	if ((e = switch_core_hash_find(g.tbl, impu))) {
+	if (g.tbl && (e = switch_core_hash_find(g.tbl, impu))) {
 		int i;
 		for (i = 0; i < 2; i++) if (e->slot[i].used) {
 			switch_set_string(e->slot[i].access_uuid, new_leg);
@@ -288,60 +292,79 @@ uint32_t mm_atcf_anchor_handover_count(void) { return g_handovers; }
 uint32_t mm_atcf_anchor_reverse_count(void) { return g_reverse_handovers; }
 uint32_t mm_atcf_anchor_emerg_count(void) { return g_emerg_handovers; }
 
+/* Apply one hold/unhold event to one table entry (caller holds g.mx).
+ * Returns 0 = event not for this entry, 1 = handled, 2 = shared-leg retrieve (bring/park filled). */
+static int hold_entry(mm_atcf_anchor_ent_t *e, const char *k, const char *uuid, int held,
+                      char *bring, size_t bl, char *park, size_t pl)
+{
+	mm_atcf_anchor_slot_t *act, *held_s;
+	int i;
+
+	/* Shared-CS-leg retrieve: both slots point their access at this UUID (post-handover).
+	 * An UNHOLD there is a call swap, not a plain hold toggle -- bring the held network
+	 * leg up, park the active one. Mirrors mm_anchor_on_hold's retrieve branch
+	 * (mod_mmtel/src/mm_anchor.c:216-229). */
+	if (e->slot[0].used && e->slot[1].used &&
+	    !strcmp(e->slot[0].access_uuid, uuid) && !strcmp(e->slot[1].access_uuid, uuid)) {
+		pick_active_held(e, &act, &held_s);
+		if (!held && act && held_s) {
+			switch_copy_string(bring, held_s->network_uuid, bl);
+			switch_copy_string(park, act->network_uuid, pl);
+			act->held = 1; held_s->held = 0;
+			return 2;
+		}
+		return 0;   /* shared leg, nothing to swap: no per-slot flag */
+	}
+	for (i = 0; i < 2; i++) {
+		mm_atcf_anchor_slot_t *s = &e->slot[i];
+		if (!s->used) continue;
+		if (!strcmp(s->access_uuid, uuid) || !strcmp(s->network_uuid, uuid)) {
+			s->held = held;
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+			    "MM_ATCF_ANCHOR hold impu=%s slot%d held=%d\n", k, i, held);
+			return 1;
+		}
+	}
+	return 0;
+}
+
 void mm_atcf_anchor_on_hold(switch_event_t *event)
 {
 	const char *uuid = switch_event_get_header(event, "Unique-ID");
+	const char *hint = switch_event_get_header(event, "variable_atcf_served_impu");
 	int held = (event->event_id == SWITCH_EVENT_CHANNEL_HOLD);
+	int r = 0;
 	switch_hash_index_t *hi;
 	char impu[256] = "", bring_network[64] = "", park_network[64] = "";
 	if (zstr(uuid)) return;
 	switch_mutex_lock(g.mx);
-	for (hi = switch_core_hash_first(g.tbl); hi; hi = switch_core_hash_next(&hi)) {
-		const void *k; void *v; mm_atcf_anchor_ent_t *e;
-		mm_atcf_anchor_slot_t *act, *held_s;
-		int matched = 0;
-		switch_core_hash_this(hi, &k, NULL, &v);
-		e = (mm_atcf_anchor_ent_t *)v;
-
-		/* Shared-CS-leg retrieve: both slots point their access at this UUID (post-handover).
-		 * An UNHOLD there is a call swap, not a plain hold toggle -- bring the held network
-		 * leg up, park the active one. Mirrors mm_anchor_on_hold's retrieve branch
-		 * (mod_mmtel/src/mm_anchor.c:216-229). */
-		if (e->slot[0].used && e->slot[1].used &&
-		    !strcmp(e->slot[0].access_uuid, uuid) && !strcmp(e->slot[1].access_uuid, uuid)) {
-			pick_active_held(e, &act, &held_s);
-			if (!held && act && held_s) {
-				switch_copy_string(bring_network, held_s->network_uuid, sizeof(bring_network));
-				switch_copy_string(park_network, act->network_uuid, sizeof(park_network));
-				act->held = 1; held_s->held = 0;
-				switch_copy_string(impu, (const char *)k, sizeof(impu));
-				switch_mutex_unlock(g.mx);
-				switch_safe_free(hi);
-				goto retrieve;
-			}
-			matched = 1;  /* matched the condition but didn't retrieve; skip per-slot check */
+	if (!g.tbl) { switch_mutex_unlock(g.mx); return; }
+	/* Access legs carry atcf_served_impu: O(1) lookup. Network legs don't, so fall back to
+	 * scanning the table (this handler sees every hold event on the switch). */
+	if (!zstr(hint)) {
+		mm_atcf_anchor_ent_t *e = switch_core_hash_find(g.tbl, hint);
+		if (e) {
+			r = hold_entry(e, hint, uuid, held, bring_network, sizeof(bring_network),
+			               park_network, sizeof(park_network));
+			if (r == 2) switch_copy_string(impu, hint, sizeof(impu));
 		}
-
-		if (!matched) {
-			int i;
-			for (i = 0; i < 2; i++) {
-				mm_atcf_anchor_slot_t *s = &e->slot[i];
-				if (!s->used) continue;
-				if (!strcmp(s->access_uuid, uuid) || !strcmp(s->network_uuid, uuid)) {
-					s->held = held;
-					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
-					    "MM_ATCF_ANCHOR hold impu=%s slot%d held=%d\n", (const char *)k, i, held);
-					switch_mutex_unlock(g.mx);
-					switch_safe_free(hi);
-					return;
-				}
+	}
+	if (!r) {
+		for (hi = switch_core_hash_first(g.tbl); hi; hi = switch_core_hash_next(&hi)) {
+			const void *k; void *v;
+			switch_core_hash_this(hi, &k, NULL, &v);
+			r = hold_entry((mm_atcf_anchor_ent_t *)v, (const char *)k, uuid, held, bring_network,
+			               sizeof(bring_network), park_network, sizeof(park_network));
+			if (r) {
+				if (r == 2) switch_copy_string(impu, (const char *)k, sizeof(impu));
+				switch_safe_free(hi);
+				break;
 			}
 		}
 	}
 	switch_mutex_unlock(g.mx);
-	return;
+	if (r != 2) return;
 
-retrieve:
 	if (!zstr(bring_network) && !zstr(uuid)) {
 		switch_stream_handle_t s1 = { 0 };
 		char a[160];

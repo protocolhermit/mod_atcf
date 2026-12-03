@@ -6,6 +6,9 @@
 #include "mm_atcf_redis.h"
 #include "mm_atcf_policy.h"
 
+/* Internal correlation-key domain only; never sent on the wire. */
+#define ATCF_KEY_DOMAIN "atcf.test"
+
 SWITCH_MODULE_LOAD_FUNCTION(mod_atcf_load);
 SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_atcf_shutdown);
 SWITCH_MODULE_DEFINITION(mod_atcf, mod_atcf_load, mod_atcf_shutdown, NULL);
@@ -41,7 +44,7 @@ static void canon_impu(const char *raw, char *out, size_t len)
 {
 	char id[256];
 	clean_identity(raw, id, sizeof(id));
-	mm_atcf_wrap_identity_uri(id, "atcf.test", out, len);
+	mm_atcf_wrap_identity_uri(id, ATCF_KEY_DOMAIN, out, len);
 }
 
 /* Hang up with the originate's real cause (486 busy, 480 no answer ...) so the UE sees why;
@@ -52,12 +55,14 @@ static void fail_call(switch_channel_t *channel, switch_call_cause_t cause)
 	                               ? SWITCH_CAUSE_NO_ROUTE_DESTINATION : cause);
 }
 
-/* Handover requests (STN-SR family) must come from the trusted MSC/MSS. When "handover-acl"
- * names a FreeSWITCH ACL list, the INVITE's source address must be in it. */
+/* Handover requests (STN-SR family) must come from the trusted MSC/MSS. Fail-closed: the
+ * INVITE's source address must be in the FreeSWITCH ACL list named by "handover-acl"; an
+ * unset ACL rejects every handover. "handover-acl=any" is the explicit opt-out. */
 static int handover_source_ok(switch_channel_t *channel, const mm_atcf_settings_t *st)
 {
 	const char *ip;
-	if (zstr(st->handover_acl)) return 1;
+	if (zstr(st->handover_acl)) return 0;
+	if (!strcasecmp(st->handover_acl, "any")) return 1;
 	ip = switch_channel_get_variable(channel, "sip_network_ip");
 	if (zstr(ip)) ip = switch_channel_get_variable(channel, "sip_received_ip");
 	return !zstr(ip) && switch_check_network_list_ip(ip, st->handover_acl);
@@ -87,12 +92,14 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 	switch_channel_t *channel = switch_core_session_get_channel(session);
 	mm_atcf_settings_t st;
 	const char *pai_raw, *dest_num;
+	int have_pai;
 	char pai[256], impu[256];
 
 	mm_atcf_config_get(&st);
 
 	pai_raw = switch_channel_get_variable(channel, "sip_P-Asserted-Identity");
-	if (zstr(pai_raw)) pai_raw = switch_channel_get_variable(channel, "caller_id_number");
+	have_pai = !zstr(pai_raw);
+	if (!have_pai) pai_raw = switch_channel_get_variable(channel, "caller_id_number");
 	clean_identity(pai_raw, pai, sizeof(pai));
 	/* destination_number, not sip_req_uri: the latter is the FULL incoming Request-URI
 	 * (user@host:port of THIS access leg), and appending a host:port to the gateway's
@@ -114,7 +121,7 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 
 	/* served IMPU: build "sip:user@domain" from the already-cleaned PAI — a stable
 	 * correlation key. No number-analysis here; that stays mod_mmtel's job. */
-	mm_atcf_wrap_identity_uri(pai, "atcf.test", impu, sizeof(impu));
+	mm_atcf_wrap_identity_uri(pai, ATCF_KEY_DOMAIN, impu, sizeof(impu));
 
 	{
 		mm_atcf_xfer_t xfer = { ATCF_XFER_PS_TO_CS, 0 };
@@ -136,6 +143,13 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 			switch_channel_hangup(channel, SWITCH_CAUSE_CALL_REJECTED);
 			return;
 		}
+		if (matched && !have_pai) {
+			/* caller_id_number is the unauthenticated From user: never key a handover on it */
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+			    "MM_ATCF_HANDOVER reject reason=no-pai\n");
+			switch_channel_hangup(channel, SWITCH_CAUSE_CALL_REJECTED);
+			return;
+		}
 		if (matched && !handover_source_ok(channel, &st)) {
 			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
 			    "MM_ATCF_HANDOVER reject reason=untrusted-source impu=%s\n", impu);
@@ -143,7 +157,10 @@ SWITCH_STANDARD_APP(atcf_inbound_function)
 			return;
 		}
 		if (matched) {
-			if (mm_atcf_anchor_handover(session, impu, &xfer) != SWITCH_STATUS_SUCCESS)
+			switch_status_t hs = mm_atcf_anchor_handover(session, impu, &xfer);
+			if (hs == SWITCH_STATUS_BREAK)   /* duplicate STN-SR: this leg is not bridged */
+				switch_channel_hangup(channel, SWITCH_CAUSE_NORMAL_CLEARING);
+			else if (hs != SWITCH_STATUS_SUCCESS)
 				switch_channel_hangup(channel, SWITCH_CAUSE_NO_ROUTE_DESTINATION);
 			return;
 		}
@@ -282,7 +299,10 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_atcf_load)
 		mm_atcf_redis_init(pool, st.redis_host, st.redis_port);
 		if (zstr(st.handover_acl))
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
-			    "atcf: handover-acl not set -- any source can trigger STN-SR call handover\n");
+			    "atcf: handover-acl not set -- ALL STN-SR handovers will be rejected (use \"any\" to opt out)\n");
+		else if (!strcasecmp(st.handover_acl, "any"))
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+			    "atcf: handover-acl=any -- any source can trigger STN-SR call handover\n");
 	}
 
 	mm_atcf_anchor_init(pool);
