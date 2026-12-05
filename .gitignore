@@ -1,12 +1,25 @@
+# build artifacts
 mod_atcf.so
 mod_atcf.la
 *.lo
 *.o
+*.so
+*.la
 .libs/
+
+# compiled unit-test binaries (built by `make test-unit`)
 tests/unit/test_atcf_util
-.superpowers/
-# sipp/FUSE transient artifacts
+tests/unit/test_atcf_slots
+
+# sipp/FUSE transient artifacts and logs
 *.fuse_hidden*
 *_errors.log
 (null)_*
-tests/unit/test_atcf_slots
+*.log
+
+# local tooling / working notes
+.claude/
+.superpowers/
+.worktrees/
+docs/superpowers/
+HANDOFF.md
