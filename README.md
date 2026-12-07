@@ -45,8 +45,10 @@ and route access-side INVITEs to `<action application="atcf_inbound"/>`. Check w
 - [Installation](docs/INSTALLATION.md)
 - [Configuration, API and policy](docs/CONFIGURATION.md)
 - [Architecture and call flows](docs/ARCHITECTURE.md)
-- [Testing](docs/TESTING.md)
+- [Testing](docs/TESTING.md) (unit tests: `make test-unit`, no FreeSWITCH needed)
 
-## License
+## Project
 
-GNU General Public License v3.0, see [LICENSE](LICENSE).
+[Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
+
+Licensed under GPL-3.0-or-later, see [LICENSE](LICENSE). Copyright (C) 2026 Protocol Hermit.
