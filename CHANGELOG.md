@@ -3,7 +3,9 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.1.0] - 2026-12-07
+
+First tagged release.
 
 ### Added
 - ATCF / ATGW module for FreeSWITCH (3GPP TS 23.216 / 23.237): anchors the access leg with real media and
